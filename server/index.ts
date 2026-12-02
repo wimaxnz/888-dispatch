@@ -1100,10 +1100,30 @@ async function singleItems() {
         title: p.title + (p.variants.length > 1 && v.title && v.title !== 'Default Title' ? ` – ${v.title}` : ''),
         image: (p.images?.find((i: any) => (i.variant_ids ?? []).includes(v.id)) ?? p.images?.[0])?.src ?? null,
         sellPrice: Number(v.price) || null,
+        ...unitOf(p.title),
       });
     }
   }
   return out.sort((a, b) => a.group.localeCompare(b.group) || a.title.localeCompare(b.title));
+}
+// Suppliers price ONE piece: one can, bottle or bag, or one whole retail pack when the item is a pack
+// ("SkyFlakes 25g x 24" = the whole pack). Our listing "(10 pcs)" means we buy 10 of that piece,
+// so our cost for the listing = supplier price x pcs.
+export function unitOf(title: string) {
+  const m = /\s*\((\d+)\s*pcs\)\s*$/i.exec(title);
+  const pcs = m ? Number(m[1]) : 1;
+  const one = m ? title.slice(0, m.index).trim() : title;
+  const packOf = /\b(\d+)\s*(sticks|sachets|packs|rolls|pulls|pcs)\b|\bx\s*(\d+)\b/i.exec(one);
+  const unit = packOf ? `1 whole pack: ${one}` : `1 piece: ${one}`;
+  return { pcs, unit };
+}
+// Price that looks wrong for one piece (much lower or higher than shelf price). Only says which way,
+// never our price, so a supplier can check their number without learning ours.
+const CHECK_LOW = 0.55, CHECK_HIGH = 1.6;
+export function priceCheck(item: { sellPrice: number | null; pcs: number }, price: number | null) {
+  if (price == null || !item.sellPrice) return null;
+  const r = price / (item.sellPrice / 1.1 / (item.pcs || 1));
+  return r < CHECK_LOW ? 'low' : r > CHECK_HIGH ? 'high' : null;
 }
 const priceOf = (x: unknown) => {
   if (x === null || x === undefined || x === '') return null;
@@ -1123,6 +1143,10 @@ async function onSupplier(req: Request, url: URL) {
     const changes = (Array.isArray(body.prices) ? body.prices : []).slice(0, 1000);
     const bad = changes.filter((c: any) => !known.has(String(c.variantId)) || Number.isNaN(priceOf(c.price)));
     if (bad.length) return json({ error: 'Some prices are not valid numbers. Please check them.', bad: bad.map((c: any) => String(c.variantId)) }, 400);
+    // Prices that look wrong for ONE piece: send them back once so the supplier can check them.
+    const byV = new Map(items.map((i) => [i.variantId, i]));
+    const check = body.confirm ? [] : changes.map((c: any) => ({ variantId: String(c.variantId), dir: priceCheck(byV.get(String(c.variantId))!, priceOf(c.price) as number | null) })).filter((c: any) => c.dir);
+    if (check.length) return json({ error: 'Please check the prices marked in orange.', check }, 409);
     const { data: before } = await db.from('supplier_prices').select('variant_id, price_php').eq('supplier_id', s.id);
     const old = new Map((before ?? []).map((r: any) => [r.variant_id, Number(r.price_php)]));
     const log: any[] = [], up: any[] = [], del: string[] = [];
@@ -1141,10 +1165,13 @@ async function onSupplier(req: Request, url: URL) {
   }
   await db.from('suppliers').update({ last_seen_at: new Date().toISOString() }).eq('id', s.id);
   const { data: mine } = await db.from('supplier_prices').select('variant_id, price_php, updated_at').eq('supplier_id', s.id);
+  const byV = new Map(items.map((i) => [i.variantId, i]));
   return json({
     supplier: { name: s.name, location: s.location },
     items: items.map(({ sellPrice, ...i }) => i), // never show our selling price to a supplier
-    prices: Object.fromEntries((mine ?? []).map((r: any) => [r.variant_id, { price: Number(r.price_php), at: r.updated_at }])),
+    prices: Object.fromEntries((mine ?? []).map((r: any) => [r.variant_id, {
+      price: Number(r.price_php), at: r.updated_at,
+      check: byV.has(r.variant_id) ? priceCheck(byV.get(r.variant_id)!, Number(r.price_php)) : null }])),
   });
 }
 

@@ -16,7 +16,7 @@
 .tabs { display: flex; gap: 6px; margin: 14px 0; border: 0; overflow: visible }
 .tabs button { flex: 0 0 auto; border: 1px solid var(--line); background: var(--surface); color: var(--ink); border-radius: 999px; padding: 8px 14px; font-weight: 600; cursor: pointer }
 .tabs button[aria-selected="true"] { background: var(--brand); color: var(--brand-ink); border-color: var(--brand) }
-.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px }
+.tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px }
 .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; min-width: 0 }
 .tile small { display: block; font-size: 11.5px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted) }
 .tile b { display: block; font: 800 22px/1.15 var(--f-head); margin-top: 4px; font-variant-numeric: tabular-nums }
@@ -37,6 +37,7 @@ td.p button:hover { outline: 1px solid var(--line) }
 td.p .best { background: var(--ok-soft); color: var(--ok); font-weight: 700 }
 td.p .pref { outline: 2px solid var(--gold) }
 td.p .pref::before { content: "★ "; color: var(--gold) }
+td.p .chk { background: #fef3c7; color: #b45309; text-decoration: underline wavy #d97706 }
 td.none { color: var(--line) }
 td.m.loss { color: var(--bad); font-weight: 700 } td.m.low { color: var(--warn, #b7791f) }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin: 8px 2px }
@@ -63,6 +64,8 @@ const peso = (n) => n == null ? '' : '₱' + Number(n).toLocaleString('en-PH', {
 const ago = (s) => { if (!s) return 'never'; const d = (Date.now() - Date.parse(s)) / 864e5; return d < 1 ? 'today' : d < 2 ? 'yesterday' : `${Math.floor(d)} days ago`; };
 const linkFor = (t) => new URL(`supplier.html?t=${t}`, location.href).href;
 let KEY = null; try { KEY = localStorage.getItem('888-admin-key'); } catch {}
+// Same check as the server: ONE piece far below or above shelf price (our price ÷ 1.10 ÷ pieces).
+const looksWrong = (i, p) => { if (p == null || !i.sellPrice) return null; const r = p / (i.sellPrice / 1.1 / (i.pcs || 1)); return r < 0.55 ? 'low' : r > 1.6 ? 'high' : null; };
 let data = null, tab = 'compare', q = '', grp = '', onlyPriced = false, fresh = {};
 
 async function api(method, body, query = '') {
@@ -102,14 +105,16 @@ function compareView(active) {
   const groups = [...new Set(data.items.map((i) => i.group))];
   const ql = q.toLowerCase();
   const rows = data.items.filter((i) => (!ql || i.title.toLowerCase().includes(ql) || i.sku.toLowerCase().includes(ql)) && (!grp || i.group === grp) && (!onlyPriced || by.has(i.variantId)));
-  let priced = 0, loss = 0, saving = 0;
+  // Supplier prices are for ONE piece; our listing "(10 pcs)" costs price x 10.
+  let priced = 0, loss = 0, saving = 0, toCheck = 0;
   for (const i of data.items) {
     const m = by.get(i.variantId); if (!m) continue;
     const ps = active.map((s) => m.get(s.id)?.p).filter((x) => x != null); if (!ps.length) continue;
-    priced++; const best = Math.min(...ps);
-    if (i.sellPrice != null && best >= i.sellPrice) loss++;
+    priced++; const best = Math.min(...ps), n = i.pcs || 1;
+    if (i.sellPrice != null && best * n >= i.sellPrice) loss++;
     const pref = data.preferred[i.variantId], pp = pref && m.get(pref)?.p;
-    if (pp != null && pp > best) saving += pp - best;
+    if (pp != null && pp > best) saving += (pp - best) * n;
+    toCheck += ps.filter((x) => looksWrong(i, x)).length;
   }
   if (!active.length) return `<div class="empty">No suppliers yet. Add one on the <b>Suppliers</b> tab, then send them their link.</div>`;
   let lastGroup = '';
@@ -118,14 +123,16 @@ function compareView(active) {
     const ps = active.map((s) => m.get(s.id)?.p).filter((x) => x != null);
     const best = ps.length ? Math.min(...ps) : null;
     const pref = data.preferred[i.variantId];
-    const cost = pref && m.get(pref) ? m.get(pref).p : best;
+    const n = i.pcs || 1;
+    const cost = pref && m.get(pref) ? m.get(pref).p * n : best != null ? best * n : null;
     const margin = cost != null && i.sellPrice ? (i.sellPrice - cost) / i.sellPrice * 100 : null;
     const head = i.group !== lastGroup ? `<tr class="grp"><td class="item" colspan="${active.length + 4}">${esc(i.group)}</td></tr>` : '';
     lastGroup = i.group;
-    return head + `<tr><td class="item">${esc(i.title)}<small>${esc(i.sku)}</small></td>
+    return head + `<tr><td class="item">${esc(i.title)}<small>${esc(i.sku)}${n > 1 ? ` · supplier price × ${n}` : ''}</small></td>
       ${active.map((s) => { const r = m.get(s.id); if (!r) return '<td class="none">—</td>';
-        const cls = [r.p === best ? 'best' : '', pref === s.id ? 'pref' : ''].join(' ');
-        return `<td class="p"><button class="${cls}" data-v="${esc(i.variantId)}" data-s="${s.id}" title="${esc(s.name)} · updated ${ago(r.at)} · click to make preferred">${peso(r.p)}</button></td>`; }).join('')}
+        const w = looksWrong(i, r.p);
+        const cls = [r.p === best ? 'best' : '', pref === s.id ? 'pref' : '', w ? 'chk' : ''].join(' ');
+        return `<td class="p"><button class="${cls}" data-v="${esc(i.variantId)}" data-s="${s.id}" title="${esc(s.name)} · updated ${ago(r.at)}${w ? ` · looks too ${w} for ONE piece, ask the supplier` : ''} · click to make preferred">${peso(r.p)}</button></td>`; }).join('')}
       <td>${peso(i.sellPrice)}</td>
       <td>${cost != null ? peso(cost) : ''}</td>
       <td class="m ${margin != null && margin <= 0 ? 'loss' : margin != null && margin < 10 ? 'low' : ''}">${margin != null ? margin.toFixed(1) + '%' : ''}</td></tr>`;
@@ -133,13 +140,14 @@ function compareView(active) {
   return `<div class="tiles">
       <div class="tile"><small>Items</small><b>${data.items.length}</b></div>
       <div class="tile"><small>Items with a price</small><b>${priced}</b></div>
+      <div class="tile"><small>Prices to check</small><b>${toCheck}</b></div>
       <div class="tile"><small>Cheapest ≥ our price</small><b>${loss}</b></div>
       <div class="tile"><small>Saving if all cheapest</small><b>${peso(saving)}</b></div></div>
     <div class="tools"><input type="search" id="q" placeholder="Search item or SKU" value="${esc(q)}" aria-label="Search">
       <select id="grp" aria-label="Category"><option value="">All categories</option>${groups.map((g) => `<option ${g === grp ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select>
       <label><input type="checkbox" id="priced" ${onlyPriced ? 'checked' : ''}> Only items with a price</label>
       <button class="btn small" id="cheapAll">Prefer cheapest for all</button></div>
-    <div class="legend"><span><i style="background:var(--ok-soft);color:var(--ok);font-weight:700">₱</i> cheapest</span><span><i style="outline:2px solid var(--gold)">★</i> your preferred supplier (click a price to choose)</span><span>Cost = preferred, or cheapest if none chosen</span></div>
+    <div class="legend"><span><i style="background:var(--ok-soft);color:var(--ok);font-weight:700">₱</i> cheapest</span><span><i style="outline:2px solid var(--gold)">★</i> your preferred supplier (click a price to choose)</span><span>Cost = preferred, or cheapest if none chosen, × pieces in our listing</span><span><i class="chk" style="background:#fef3c7;color:#b45309">₱</i> looks wrong for ONE piece</span></div>
     <div class="scroll"><table><thead><tr><th class="item">Item</th>
       ${active.map((s) => { const n = data.prices.filter((r) => r.s === s.id).length; return `<th>${esc(s.name)}<small>${esc(s.location || '')}</small><small>${n}/${data.items.length} items</small></th>`; }).join('')}
       <th>Our price</th><th>Cost</th><th>Margin</th></tr></thead><tbody>${body || `<tr><td class="item" colspan="${active.length + 4}">No items match.</td></tr>`}</tbody></table></div>`;
