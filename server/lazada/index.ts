@@ -3,6 +3,8 @@
 //   GET  /lazada-auth?code=...    -> Lazada sends the owner back here; we swap the code for shop tokens
 //   POST /lazada-auth/refresh     -> daily from pg_cron (x-cron-key): renews the access token before it runs out
 //   POST /lazada-auth/fulfil      -> from the dispatch "api" function only (x-cron-key): pack / shipping label / ready to ship
+//   POST /lazada-auth/stock       -> owner-approved: set every SKU's sellable stock (snapshot saved first)
+//   POST /lazada-auth/stock-sync  -> pg_cron after supplier price saves: stock follows supplier prices (lazada-stock.sql)
 // The App Secret lives only in app_secrets.lazada_app_secret (pasted by the owner). Tokens are kept in
 // public.lazada_tokens (RLS on, no policies: only the service role can read them) and never shown on a page.
 import { createClient } from 'npm:@supabase/supabase-js@2.45.4';
@@ -55,6 +57,39 @@ async function callApi(path: string, extra: Record<string, string>, method: 'GET
   return out;
 }
 
+// Every SKU in the shop: item, SKU ids, seller SKU, current sellable quantity.
+async function listSkus() {
+  const skus: any[] = [];
+  for (let offset = 0; offset < 1000; offset += 50) {
+    const r = await callApi('/products/get', { filter: 'all', offset: String(offset), limit: '50' });
+    const prods = r?.data?.products ?? [];
+    for (const p of prods) for (const s of p.skus ?? []) skus.push({ item_id: String(p.item_id), sku_id: String(s.SkuId), seller_sku: s.SellerSku, quantity: s.quantity, name: p.attributes?.name });
+    if (prods.length < 50) break;
+  }
+  return skus;
+}
+
+// Set sellable stock for a list of SKUs, 20 per call. Lazada allows only a few calls per second,
+// so wait between batches and retry when it answers ApiCallLimit.
+async function pushStock(list: any[], qty: number) {
+  const xml = (b: any[]) => '<Request><Product><Skus>' + b.map((s) =>
+    `<Sku><ItemId>${s.item_id}</ItemId><SkuId>${s.sku_id}</SkuId><SellableQuantity>${qty}</SellableQuantity></Sku>`).join('') + '</Skus></Product></Request>';
+  const errors: any[] = []; let sent = 0;
+  for (let i = 0; i < list.length; i += 20) {
+    const batch = list.slice(i, i + 20);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      try { const r = await callApi('/product/stock/sellable/update', { payload: xml(batch) }, 'POST'); sent += batch.length; if (r?.detail?.length) errors.push(r.detail); break; }
+      catch (e) {
+        const msg = String((e as Error).message ?? e);
+        if (/ApiCallLimit/.test(msg) && attempt < 3) continue;
+        errors.push({ from: batch[0].seller_sku, error: msg }); break;
+      }
+    }
+  }
+  return { sent, errors };
+}
+
 async function save(t: any) {
   const now = Date.now();
   const row = {
@@ -101,6 +136,51 @@ Deno.serve(async (req) => {
         if (prods.length < 50) break;
       }
       return Response.json({ ok: true, count: out.length, skus: out });
+    }
+    // Owner-approved stock switch (x-cron-key only). Body: { quantity: 0, dry?: true, only?: [seller_sku...] }.
+    // Saves the current stock of every SKU to event_log (type lazada_stock_snapshot) first, so it can be restored.
+    if (req.method === 'POST' && url.pathname.endsWith('/stock')) {
+      if (!same(req.headers.get('x-cron-key'), await secret('cron_key'))) return new Response('forbidden', { status: 403 });
+      const { quantity, dry, only } = await req.json();
+      const qty = Number(quantity);
+      if (!Number.isInteger(qty) || qty < 0 || qty > 999) return Response.json({ ok: false, error: 'bad quantity' }, { status: 400 });
+      const skus: any[] = [];
+      for (let offset = 0; offset < 1000; offset += 50) {
+        const r = await callApi('/products/get', { filter: 'all', offset: String(offset), limit: '50' });
+        const prods = r?.data?.products ?? [];
+        for (const p of prods) for (const s of p.skus ?? []) skus.push({ item_id: String(p.item_id), sku_id: String(s.SkuId), seller_sku: s.SellerSku, quantity: s.quantity, name: p.attributes?.name });
+        if (prods.length < 50) break;
+      }
+      const todo = Array.isArray(only) ? skus.filter((s) => only.includes(s.seller_sku)) : skus;
+      if (dry) return Response.json({ ok: true, dry: true, count: todo.length, sample: todo.slice(0, 5) });
+      await db.from('event_log').insert({ at: new Date().toISOString(), type: 'lazada_stock_snapshot', data: { set_to: qty, skus } });
+      const { sent, errors } = await pushStock(todo, qty);
+      return Response.json({ ok: errors.length === 0, total: todo.length, sent, errors });
+    }
+    // Stock from supplier prices (pg_cron via run_lazada_stock_sync after a supplier saves, and daily).
+    // The database decides (lazada_wanted_stock): priced single = 5, complete package = 5, everything else = 0.
+    // Only turns items on (0 -> 5) or off (>0 -> 0); a listing that already has stock keeps its count.
+    if (req.method === 'POST' && url.pathname.endsWith('/stock-sync')) {
+      if (!same(req.headers.get('x-cron-key'), await secret('cron_key'))) return new Response('forbidden', { status: 403 });
+      const { dry } = await req.json().catch(() => ({}));
+      const skus = await listSkus();
+      const { data: want, error } = await db.rpc('lazada_wanted_stock', { skus: skus.map((s) => s.seller_sku) });
+      if (error) throw new Error('wanted_stock: ' + error.message);
+      const byS = new Map((want ?? []).map((w: any) => [w.seller_sku, w]));
+      const off = skus.filter((s) => (byS.get(s.seller_sku) as any)?.qty === 0 && Number(s.quantity) > 0);
+      const on = skus.filter((s) => Number((byS.get(s.seller_sku) as any)?.qty) > 0 && Number(s.quantity) === 0);
+      const plan = {
+        off: off.map((s) => ({ sku: s.seller_sku, was: s.quantity, why: (byS.get(s.seller_sku) as any)?.reason })),
+        on: on.map((s) => ({ sku: s.seller_sku, why: (byS.get(s.seller_sku) as any)?.reason })),
+      };
+      if (dry) return Response.json({ ok: true, dry: true, total: skus.length, ...plan });
+      const errors: any[] = [];
+      if (off.length) errors.push(...(await pushStock(off, 0)).errors);
+      if (on.length) errors.push(...(await pushStock(on, 5)).errors);
+      const result = { at: new Date().toISOString(), total: skus.length, turned_off: plan.off, turned_on: plan.on, errors };
+      await db.from('lazada_stock_sync').update({ last_result: result }).eq('id', 1);
+      if (off.length || on.length || errors.length) await db.from('event_log').insert({ at: result.at, type: 'lazada_stock_sync', data: result });
+      return Response.json({ ok: errors.length === 0, ...result });
     }
     // Every 5 minutes from pg_cron: orders created or changed in the last 2 days -> the dispatch "api" function.
     // It ignores orders whose Lazada status hasn't changed, so reading the same orders again is harmless.
@@ -163,7 +243,7 @@ Deno.serve(async (req) => {
     const msg = String((e as Error).message ?? e);
     console.error('lazada-auth', msg);
     if (msg === 'missing_secret') return page('One step first', 'The Lazada App Secret is not saved yet. Paste it into Supabase <b>app_secrets</b> as <b>lazada_app_secret</b>, then open this link again.', 400);
-    if (/\/(products|read|orders-sync|fulfil)$/.test(url.pathname)) return Response.json({ ok: false, error: msg }, { status: 500 });
+    if (/\/(products|read|orders-sync|fulfil|stock|stock-sync)$/.test(url.pathname)) return Response.json({ ok: false, error: msg }, { status: 500 });
     return page('Lazada did not connect', `Lazada answered: ${esc(msg)}. Open this link again to retry; the sign-in code only works once and only for a few minutes.`, 400);
   }
 });
