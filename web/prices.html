@@ -48,6 +48,18 @@ td.m.loss { color: var(--bad); font-weight: 700 } td.m.low { color: var(--warn, 
 .srow .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end }
 .srow.off { opacity: .55 }
 .newlink { grid-column: 1 / -1; background: var(--gold-soft); border-radius: 10px; padding: 10px 12px; font-size: 13.5px; word-break: break-all }
+.thread { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 10px; display: grid; gap: 8px }
+.msgs { display: grid; gap: 8px; max-height: 50vh; overflow-y: auto; padding: 4px 2px }
+.bub { max-width: 86%; padding: 8px 11px; border-radius: 12px; font-size: 14px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere }
+.bub.us { background: var(--gold-soft); justify-self: end; border-bottom-right-radius: 4px }
+.bub.them { background: #e7f0ea; justify-self: start; border-bottom-left-radius: 4px }
+.bub small { display: block; color: var(--muted); font-size: 11.5px; margin-bottom: 2px; white-space: normal }
+.bub .about { display: block; font-size: 12.5px; font-weight: 600; margin-bottom: 3px }
+.thread textarea { width: 100%; min-height: 70px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font: inherit; font-size: 14.5px; background: var(--surface); resize: vertical; box-sizing: border-box }
+.thread .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center }
+.thread select { flex: 1 1 220px; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font: inherit; font-size: 14px; background: var(--surface) }
+.thread label { display: flex; gap: 6px; align-items: center; font-size: 14px }
+.badge { background: var(--bad); color: #fff; border-radius: 999px; padding: 0 7px; font-size: 12px; font-weight: 700; margin-left: 4px }
 form.add { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 8px; align-items: end }
 @media (max-width: 760px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)) } .srow, form.add { grid-template-columns: 1fr } .srow .acts { justify-content: flex-start } }
 </style>
@@ -67,6 +79,27 @@ let KEY = null; try { KEY = localStorage.getItem('888-admin-key'); } catch {}
 // Same check as the server: ONE piece far below or above shelf price (our price ÷ 1.10 ÷ pieces).
 const looksWrong = (i, p) => { if (p == null || !i.sellPrice) return null; const r = p / (i.sellPrice / 1.1 / (i.pcs || 1)); return r < 0.55 ? 'low' : r > 1.6 ? 'high' : null; };
 let data = null, tab = 'compare', q = '', grp = '', onlyPriced = false, fresh = {};
+let openThread = null, mDraft = {}, mItem = {}, mSms = {}, mNote = {};
+const when = (s) => s ? new Date(s).toLocaleString('en-PH', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : '';
+const newFrom = (sid) => (data.messages || []).filter((m) => m.s === sid && !m.owner && !m.seen).length;
+const titleOf = (v) => data.items.find((i) => i.variantId === v)?.title || '';
+// Draft a question listing this supplier's prices that look wrong for ONE piece.
+function checkQuestion(sid) {
+  const bad = data.prices.filter((r) => r.s === sid).map((r) => { const i = data.items.find((x) => x.variantId === r.v); const w = i && looksWrong(i, r.p); return w ? `- ${i.title} (${peso(r.p)})` : null; }).filter(Boolean);
+  if (!bad.length) return '';
+  return `Pakisuyo po, paki-check ulit ang mga presyong ito. Ang presyo po ay para sa ISANG piraso lang (nakasulat sa ilalim ng bawat item kung ano ang isang piraso). Naka-orange po sila sa page ninyo:\n${bad.join('\n')}\nKung tama po, pindutin lang ang Save anyway. Salamat po!`;
+}
+function threadView(s) {
+  const ms = (data.messages || []).filter((m) => m.s === s.id);
+  const sms = mSms[s.id] ?? true;
+  return `<div class="thread"><div class="msgs" id="msgs-${s.id}">${ms.length ? ms.map((m) => `<div class="bub ${m.owner ? 'us' : 'them'}"><small>${m.owner ? 'You (888)' : esc(s.name)} · ${when(m.at)}${m.owner ? (m.seen ? ' · seen' : ' · not seen yet') : ''}${m.owner && m.sms ? ` · text: ${esc(m.sms)}` : ''}</small>${m.v ? `<span class="about">About: ${esc(titleOf(m.v))}</span>` : ''}${esc(m.body)}</div>`).join('') : '<small class="note">No messages yet.</small>'}</div>
+    <textarea data-mtext="${s.id}" maxlength="1000" placeholder="Write a question for ${esc(s.name)}…">${esc(mDraft[s.id] || '')}</textarea>
+    <div class="row"><select data-mitem="${s.id}"><option value="">About an item (optional)</option>${data.items.map((i) => `<option value="${esc(i.variantId)}" ${mItem[s.id] === i.variantId ? 'selected' : ''}>${esc(i.title)}</option>`).join('')}</select>
+      <label><input type="checkbox" data-msms="${s.id}" ${sms ? 'checked' : ''}> Text them the link</label>
+      <button class="btn small" data-act="askChecks" data-id="${s.id}">Ask about prices to check</button>
+      <button class="btn primary small" data-act="sendMsg" data-id="${s.id}">Send</button></div>
+    ${mNote[s.id] ? `<small class="note">${esc(mNote[s.id])}</small>` : ''}</div>`;
+}
 
 async function api(method, body, query = '') {
   const res = await fetch(`${API}/sadmin${query}`, { method, headers: { 'content-type': 'application/json', 'x-admin-key': KEY || '' }, body: body ? JSON.stringify(body) : undefined });
@@ -95,7 +128,7 @@ function render() {
   const active = data.suppliers.filter((s) => s.active);
   app.innerHTML = `<div class="tabs" role="tablist">
       <button role="tab" data-tab="compare" aria-selected="${tab === 'compare'}">Compare prices</button>
-      <button role="tab" data-tab="suppliers" aria-selected="${tab === 'suppliers'}">Suppliers (${active.length})</button></div>
+      <button role="tab" data-tab="suppliers" aria-selected="${tab === 'suppliers'}">Suppliers (${active.length})${(() => { const n = (data.messages || []).filter((m) => !m.owner && !m.seen).length; return n ? `<span class="badge">${n} new</span>` : ''; })()}</button></div>
     <div id="body"></div>`;
   document.getElementById('body').innerHTML = tab === 'compare' ? compareView(active) : suppliersView();
 }
@@ -165,7 +198,9 @@ function suppliersView() {
       <div><b>${esc(s.name)}</b><small>${esc([s.location, s.contact].filter(Boolean).join(' · '))}</small></div>
       <div><small><b>${counts.get(s.id) || 0} of ${data.items.length}</b> items · ${!(counts.get(s.id)) ? 'not started' : counts.get(s.id) >= data.items.length ? '<b style="color:var(--ok)">full list</b>' : 'partial list'}</small><small>Last opened: ${ago(s.last_seen_at)}</small></div>
       <div class="acts">${s.link_token && s.active ? `<button class="btn small" data-act="copyLink" data-id="${s.id}">Copy link</button>` : ''}<button class="btn small" data-act="newLink" data-id="${s.id}">New link</button>
+        <button class="btn small" data-act="thread" data-id="${s.id}">${openThread === s.id ? 'Hide messages' : 'Messages'}${newFrom(s.id) ? `<span class="badge">${newFrom(s.id)} new</span>` : ''}</button>
         <button class="btn small ${s.active ? 'danger' : ''}" data-act="toggle" data-id="${s.id}">${s.active ? 'Switch off' : 'Switch on'}</button></div>
+      ${openThread === s.id ? threadView(s) : ''}
       ${fresh[s.id] ? `<div class="newlink"><b>Send this link to ${esc(s.name)}:</b><br>${esc(linkFor(fresh[s.id]))}<br><small>Any older link for this supplier no longer works.</small></div>` : ''}
     </div>`).join('') || '<div class="empty">No suppliers yet.</div>'}</div>`;
 }
@@ -180,9 +215,12 @@ app.addEventListener('submit', async (e) => {
   }
 });
 app.addEventListener('input', (e) => {
+  if (e.target.dataset.mtext) { mDraft[e.target.dataset.mtext] = e.target.value; return; }
   if (e.target.id === 'q') { q = e.target.value; const pos = e.target.selectionStart; render(); const el = document.getElementById('q'); el.focus(); el.setSelectionRange(pos, pos); }
 });
 app.addEventListener('change', (e) => {
+  if (e.target.dataset.mitem) { mItem[e.target.dataset.mitem] = e.target.value; return; }
+  if (e.target.dataset.msms) { mSms[e.target.dataset.msms] = e.target.checked; return; }
   if (e.target.id === 'grp') { grp = e.target.value; render(); }
   if (e.target.id === 'priced') { onlyPriced = e.target.checked; render(); }
 });
@@ -205,6 +243,31 @@ app.addEventListener('click', async (e) => {
   }
   const b = e.target.closest('[data-act]'); if (!b) return;
   const s = data.suppliers.find((x) => x.id === b.dataset.id);
+  if (b.dataset.act === 'thread') {
+    openThread = openThread === s.id ? null : s.id; render();
+    const box = document.getElementById(`msgs-${s.id}`); if (box) box.scrollTop = box.scrollHeight;
+    if (openThread && newFrom(s.id)) { try { await api('POST', { act: 'readThread', supplierId: s.id }); for (const m of data.messages) if (m.s === s.id && !m.owner) m.seen = m.seen || new Date().toISOString(); } catch {} }
+    return;
+  }
+  if (b.dataset.act === 'askChecks') {
+    const t = checkQuestion(s.id);
+    mNote[s.id] = t ? '' : 'No prices to check for this supplier.';
+    if (t) mDraft[s.id] = t;
+    render(); return;
+  }
+  if (b.dataset.act === 'sendMsg') {
+    const text = (mDraft[s.id] || '').trim();
+    if (!text) { mNote[s.id] = 'Type a message first.'; render(); return; }
+    b.disabled = true;
+    try {
+      const r = await api('POST', { act: 'message', supplierId: s.id, text, variantId: mItem[s.id] || null, sms: mSms[s.id] ?? true });
+      data.messages = (data.messages || []).filter((m) => m.s !== s.id).concat(r.messages.map((m) => ({ ...m, s: s.id })));
+      mDraft[s.id] = ''; mItem[s.id] = '';
+      mNote[s.id] = (mSms[s.id] ?? true) ? (r.sms === 'sent' ? 'Sent, and texted them the link.' : `Saved on their page. ${r.sms || ''}`) : 'Sent. It shows on their page (no text sent).';
+      render(); const box = document.getElementById(`msgs-${s.id}`); if (box) box.scrollTop = box.scrollHeight;
+    } catch (err) { mNote[s.id] = err.message; render(); }
+    return;
+  }
   if (b.dataset.act === 'copyLink') { const l = linkFor(fresh[s.id] || s.link_token); try { await navigator.clipboard.writeText(l); b.textContent = 'Copied'; } catch { prompt('Copy this link:', l); } return; }
   if (b.dataset.act === 'newLink') {
     if (!confirm(`Make a new link for ${s.name}? Their old link will stop working.`)) return;

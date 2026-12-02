@@ -1131,6 +1131,15 @@ const priceOf = (x: unknown) => {
   return Number.isFinite(n) && n > 0 && n < 1_000_000 ? n : NaN;
 };
 
+// ---------- Supplier message thread (under each supplier's price list) ----------
+const SUPPLIER_PAGE = 'https://wimaxnz.github.io/888-dispatch/supplier.html?t=';
+const PRICES_PAGE = 'https://wimaxnz.github.io/888-dispatch/prices.html';
+const cleanMsg = (x: unknown) => (typeof x === 'string' ? x.replace(/\r\n/g, '\n').trim().slice(0, 1000) : '');
+async function threadOf(supplierId: string) {
+  const { data } = await db.from('supplier_messages').select('id, from_owner, body, variant_id, at, seen_at').eq('supplier_id', supplierId).order('id').limit(300);
+  return (data ?? []).map((m: any) => ({ id: m.id, owner: m.from_owner, body: m.body, v: m.variant_id, at: m.at, seen: m.seen_at }));
+}
+
 async function onSupplier(req: Request, url: URL) {
   const body = req.method === 'POST' ? await req.json() : {};
   const token = String(body.t ?? url.searchParams.get('t') ?? '');
@@ -1138,6 +1147,21 @@ async function onSupplier(req: Request, url: URL) {
   const { data: s } = await db.from('suppliers').select('id, name, location, active').eq('token_hash', await sha256(token)).maybeSingle();
   if (!s || !s.active) return json({ error: 'This link is not valid. Ask 888 for a new one.' }, 403);
   const items = await singleItems();
+  if (req.method === 'POST' && body.act === 'message') {
+    const text = cleanMsg(body.text);
+    if (!text) return json({ error: 'Type a message first.' }, 400);
+    const v = body.variantId ? String(body.variantId) : null;
+    if (v && !items.some((i) => i.variantId === v)) return json({ error: 'Unknown item.' }, 400);
+    const dayAgo = new Date(Date.now() - 864e5).toISOString();
+    const { count } = await db.from('supplier_messages').select('id', { count: 'exact', head: true }).eq('supplier_id', s.id).eq('from_owner', false).gte('at', dayAgo);
+    if ((count ?? 0) >= 50) return json({ error: 'Too many messages today. Please try again tomorrow.' }, 429);
+    const { error } = await db.from('supplier_messages').insert({ supplier_id: s.id, from_owner: false, body: text, variant_id: v });
+    if (error) throw error;
+    await db.from('suppliers').update({ last_seen_at: new Date().toISOString() }).eq('id', s.id);
+    const item = v ? items.find((i) => i.variantId === v)?.title : null;
+    await alertOwner([{ kind: 'owner', ref: 'supplier-msg', message: `888: ${String(s.name).slice(0, 40)} replied${item ? ` about ${item.slice(0, 40)}` : ''}: "${text.slice(0, 90)}${text.length > 90 ? '…' : ''}" ${PRICES_PAGE}` }]);
+    return json({ ok: true, messages: await threadOf(s.id) });
+  }
   if (req.method === 'POST') {
     const known = new Set(items.map((i) => i.variantId));
     const changes = (Array.isArray(body.prices) ? body.prices : []).slice(0, 1000);
@@ -1166,7 +1190,11 @@ async function onSupplier(req: Request, url: URL) {
   await db.from('suppliers').update({ last_seen_at: new Date().toISOString() }).eq('id', s.id);
   const { data: mine } = await db.from('supplier_prices').select('variant_id, price_php, updated_at').eq('supplier_id', s.id);
   const byV = new Map(items.map((i) => [i.variantId, i]));
+  const messages = await threadOf(s.id);
+  // The supplier has now seen 888's messages.
+  if (messages.some((m) => m.owner && !m.seen)) await db.from('supplier_messages').update({ seen_at: new Date().toISOString() }).eq('supplier_id', s.id).eq('from_owner', true).is('seen_at', null);
   return json({
+    messages,
     supplier: { name: s.name, location: s.location },
     items: items.map(({ sellPrice, ...i }) => i), // never show our selling price to a supplier
     prices: Object.fromEntries((mine ?? []).map((r: any) => [r.variant_id, {
@@ -1200,6 +1228,34 @@ async function onSupplierAdmin(req: Request, url: URL) {
       await db.from('suppliers').update({ name, location: clean(b.location), contact: clean(b.contact, 120), active: b.active !== false }).eq('id', String(b.id));
       return json({ ok: true });
     }
+    if (b.act === 'message') {
+      const text = cleanMsg(b.text);
+      if (!text) return json({ error: 'Type a message first.' }, 400);
+      const { data: sup } = await db.from('suppliers').select('id, name, contact, active, link_token').eq('id', String(b.supplierId ?? '')).maybeSingle();
+      if (!sup) return json({ error: 'Unknown supplier.' }, 400);
+      const v = b.variantId ? String(b.variantId) : null;
+      let sms: string | null = null;
+      if (b.sms) {
+        // Text the supplier their page link (at most 5 texts per supplier per day).
+        const to = normalizePH(String(sup.contact ?? ''));
+        const dayAgo = new Date(Date.now() - 864e5).toISOString();
+        const { count } = await db.from('sms_log').select('id', { count: 'exact', head: true }).eq('kind', 'supplier').eq('ref', sup.id).gte('at', dayAgo);
+        if (!sup.active || !sup.link_token) sms = 'Not sent: supplier is switched off';
+        else if (!to) sms = 'Not sent: no Philippine mobile number in Contact';
+        else if ((count ?? 0) >= 5) sms = 'Not sent: 5 texts already today';
+        else {
+          const [r] = await sendTexts([{ to, kind: 'supplier', ref: sup.id, message: `888 Grocery: May tanong po kami sa price list ninyo. Pakisagot dito: ${SUPPLIER_PAGE}${sup.link_token}` }]);
+          sms = r?.ok ? 'sent' : `Not sent: ${String(r?.response ?? 'error').slice(0, 80)}`;
+        }
+      }
+      const { error } = await db.from('supplier_messages').insert({ supplier_id: sup.id, from_owner: true, body: text, variant_id: v, sms });
+      if (error) throw error;
+      return json({ ok: true, sms, messages: await threadOf(sup.id) });
+    }
+    if (b.act === 'readThread') {
+      await db.from('supplier_messages').update({ seen_at: new Date().toISOString() }).eq('supplier_id', String(b.supplierId ?? '')).eq('from_owner', false).is('seen_at', null);
+      return json({ ok: true });
+    }
     if (b.act === 'prefer') {
       const v = String(b.variantId ?? '');
       if (!b.supplierId) await db.from('preferred_supplier').delete().eq('variant_id', v);
@@ -1212,13 +1268,15 @@ async function onSupplierAdmin(req: Request, url: URL) {
     const { data } = await db.from('supplier_price_log').select('supplier_id, variant_id, old_php, new_php, at').order('id', { ascending: false }).limit(200);
     return json({ log: data ?? [] });
   }
-  const [items, sup, pr, pref] = await Promise.all([
+  const [items, sup, pr, pref, msg] = await Promise.all([
     singleItems(),
     db.from('suppliers').select('id, name, location, contact, active, created_at, last_seen_at, link_token').order('created_at'),
     db.from('supplier_prices').select('supplier_id, variant_id, price_php, updated_at'),
     db.from('preferred_supplier').select('variant_id, supplier_id'),
+    db.from('supplier_messages').select('id, supplier_id, from_owner, body, variant_id, at, seen_at, sms').order('id', { ascending: false }).limit(1000),
   ]);
   return json({
+    messages: (msg.data ?? []).reverse().map((m: any) => ({ id: m.id, s: m.supplier_id, owner: m.from_owner, body: m.body, v: m.variant_id, at: m.at, seen: m.seen_at, sms: m.sms })),
     items, suppliers: sup.data ?? [],
     prices: (pr.data ?? []).map((r: any) => ({ s: r.supplier_id, v: r.variant_id, p: Number(r.price_php), at: r.updated_at })),
     preferred: Object.fromEntries((pref.data ?? []).map((r: any) => [r.variant_id, r.supplier_id])),

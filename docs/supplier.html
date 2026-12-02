@@ -32,6 +32,22 @@ li.bad .pin { border-color: var(--bad); background: var(--bad-soft) }
 .list .t .u b { color: var(--gold) }
 .list .t .chk { color: #b45309; font-weight: 600; font-size: 12.5px; margin-top: 2px }
 li.warn .pin { border-color: #d97706; background: #fef3c7 }
+.thread { margin-top: 22px }
+.thread h3 { font-size: 16px; margin: 0 0 8px }
+.msgs { display: grid; gap: 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 12px; max-height: 60vh; overflow-y: auto }
+.bub { max-width: 86%; padding: 8px 11px; border-radius: 12px; font-size: 14.5px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere }
+.bub.them { background: var(--gold-soft); justify-self: start; border-bottom-left-radius: 4px }
+.bub.me { background: #e7f0ea; justify-self: end; border-bottom-right-radius: 4px }
+.bub small { display: block; color: var(--muted); font-size: 11.5px; margin-bottom: 2px; white-space: normal }
+.bub .about { display: block; font-size: 12.5px; font-weight: 600; color: var(--ink); margin-bottom: 3px }
+.bub button { all: unset; cursor: pointer; color: var(--gold); font-size: 12.5px; font-weight: 600; margin-top: 4px; display: inline-block }
+.compose { display: grid; gap: 8px; margin-top: 10px }
+.compose textarea { width: 100%; min-height: 70px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font: inherit; font-size: 15px; background: var(--surface); resize: vertical; box-sizing: border-box }
+.compose select { border: 1px solid var(--line); border-radius: 10px; padding: 9px 10px; font: inherit; font-size: 14px; background: var(--surface); min-width: 0; max-width: 100% }
+.compose .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center } .compose .row select { flex: 1 1 200px }
+.compose .msgnote { font-size: 13.5px; color: var(--muted) }
+.newq { display: block; margin-top: 10px; background: #fef3c7; color: #92400e; border-radius: 10px; padding: 10px 12px; font-size: 14.5px; font-weight: 600; text-decoration: none }
+.list .t .ask { display: block; color: #92400e; font-weight: 600; font-size: 12.5px; margin-top: 2px; text-decoration: none }
 .example { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: 14px; margin: 10px 0 }
 .savebar { position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--line); padding: 10px 0 calc(10px + env(safe-area-inset-bottom)); display: flex; gap: 10px; align-items: center; margin-top: 16px }
 .savebar .msg { flex: 1; font-size: 14px; color: var(--muted) }
@@ -56,6 +72,24 @@ const thumb = (u) => { try { const x = new URL(u); x.searchParams.set('width', '
 const money = (n) => n == null ? '' : Number(n).toFixed(2);
 const day = (s) => s ? new Date(s).toLocaleDateString('en-PH', { day: 'numeric', month: 'short' }) : '';
 let data = null, edits = new Map(), filter = '', onlyMine = false, checks = new Map(), confirmNext = false;
+let draft = '', draftItem = '', sending = false, newFrom888 = 0;
+const when = (s) => s ? new Date(s).toLocaleString('en-PH', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : '';
+const titleOf = (v) => data.items.find((i) => i.variantId === v)?.title || '';
+// Items whose latest message is a question from 888 (not answered yet).
+function openQuestions() {
+  const last = new Map();
+  for (const m of data.messages || []) if (m.v) last.set(m.v, m.owner);
+  return new Set([...last].filter(([, owner]) => owner).map(([v]) => v));
+}
+function threadHtml() {
+  const ms = data.messages || [];
+  return `<section class="thread" id="thread"><h3>Messages with 888 Grocery</h3>
+    <div class="msgs" id="msgs">${ms.length ? ms.map((m) => `<div class="bub ${m.owner ? 'them' : 'me'}"><small>${m.owner ? '888 Grocery' : 'You'} · ${when(m.at)}</small>${m.v ? `<span class="about">About: ${esc(titleOf(m.v))}</span>` : ''}${esc(m.body)}${m.owner ? `<br><button data-reply="${esc(m.v || '')}">Reply</button>` : ''}</div>`).join('') : '<div class="msgnote">No messages yet. If you have a question for 888 Grocery, write it here.</div>'}</div>
+    <div class="compose"><textarea id="mtext" maxlength="1000" placeholder="Write your answer or question here…" aria-label="Your message">${esc(draft)}</textarea>
+      <div class="row"><select id="mitem" aria-label="About an item (optional)"><option value="">About an item (optional)</option>${data.items.map((i) => `<option value="${esc(i.variantId)}" ${i.variantId === draftItem ? 'selected' : ''}>${esc(i.title)}</option>`).join('')}</select>
+      <button class="btn primary" id="msend" ${sending ? 'disabled' : ''}>Send message</button></div>
+      <div class="msgnote" id="mmsg"></div></div></section>`;
+}
 // "1 piece: Spam 340g" -> what ONE means for this item.
 const unitWord = (i) => /^1 whole pack/i.test(i.unit || '') ? '1 whole pack' : '1 piece';
 const checkText = (i, dir) => `Please check: this looks too ${dir} for ${unitWord(i)}${i.pcs > 1 ? ` (not the pack of ${i.pcs})` : ''}.`;
@@ -88,17 +122,21 @@ function render() {
   const q = filter.toLowerCase();
   const shown = data.items.filter((i) => (!q || i.title.toLowerCase().includes(q)) && (!onlyMine || data.prices[i.variantId] || edits.has(i.variantId)));
   const groups = [...new Set(shown.map((i) => i.group))];
+  asked = openQuestions();
   app.innerHTML = `
     <div class="card"><h2>Hello, ${esc(data.supplier.name)}</h2>
       <p class="note">Please type the price you charge 888 Grocery for <b>ONE piece</b> of each item, in pesos. Under each item it says what one piece is. <b>Leave an item blank if you don't supply it.</b> You can come back to this link any time to update your prices.</p>
       <div class="example">Example: <b>Mega Sardines 155g (10 pcs)</b> → type the price of <b>1 can</b>, not 10 cans.<br><b>SkyFlakes 25g x 24</b> → type the price of <b>1 whole pack</b> of 24.</div>
-      <div class="count" id="countTop">${countText()}</div></div>
+      <div class="count" id="countTop">${countText()}</div>
+      ${newFrom888 ? `<a class="newq" href="#thread">💬 888 Grocery sent you ${newFrom888 > 1 ? newFrom888 + ' new messages' : 'a new message'}. Tap here to read and answer.</a>` : ''}</div>
     <div class="tools" style="margin-top:14px"><input type="search" id="q" placeholder="Search items" value="${esc(filter)}" aria-label="Search items">
       <label><input type="checkbox" id="mine" ${onlyMine ? 'checked' : ''}> Only my priced items</label></div>
     ${groups.length ? groups.map((g) => `<section class="group"><h3>${esc(g)}</h3><ul class="list">${shown.filter((i) => i.group === g).map(row).join('')}</ul></section>`).join('') : '<div class="empty" style="margin-top:14px">No items match.</div>'}
+    ${threadHtml()}
     <div class="savebar"><div class="msg"><span class="count small" id="countBottom">${countText()}</span><span id="msg">${edits.size ? `${edits.size} change${edits.size > 1 ? 's' : ''} not saved yet` : 'All prices saved'}</span></div>
       <button class="btn primary" id="save" ${edits.size ? '' : 'disabled'}>${confirmNext ? 'Save anyway' : 'Save prices'}</button></div>`;
 }
+let asked = new Set();
 function row(i) {
   const cur = data.prices[i.variantId];
   const val = edits.has(i.variantId) ? edits.get(i.variantId) : money(cur?.price);
@@ -106,11 +144,12 @@ function row(i) {
   const dir = checks.get(i.variantId) || (!changed && cur?.check) || null;
   return `<li class="${bad ? 'bad' : dir ? 'warn' : changed ? 'changed' : ''}" data-v="${esc(i.variantId)}">
     ${i.image ? `<img src="${esc(thumb(i.image))}" alt="" loading="lazy">` : '<div class="ph"></div>'}
-    <div class="t">${esc(i.title)}<small class="u">Price for <b>${unitWord(i)}</b>${i.pcs > 1 ? ` · not the pack of ${i.pcs}` : ''}</small>${dir ? `<small class="chk">${esc(checkText(i, dir))}</small>` : ''}${cur && !changed ? `<small>Updated ${day(cur.at)}</small>` : ''}</div>
+    <div class="t">${esc(i.title)}${asked.has(i.variantId) ? '<a class="ask" href="#thread">💬 888 has a question about this item. See messages below.</a>' : ''}<small class="u">Price for <b>${unitWord(i)}</b>${i.pcs > 1 ? ` · not the pack of ${i.pcs}` : ''}</small>${dir ? `<small class="chk">${esc(checkText(i, dir))}</small>` : ''}${cur && !changed ? `<small>Updated ${day(cur.at)}</small>` : ''}</div>
     <div class="pin"><span>₱</span><input inputmode="decimal" autocomplete="off" value="${esc(val)}" aria-label="Your price for ${esc(i.title)}" placeholder=""></div></li>`;
 }
 
 app.addEventListener('input', (e) => {
+  if (e.target.id === 'mtext') { draft = e.target.value; return; }
   if (e.target.id === 'q') { filter = e.target.value; const pos = e.target.selectionStart; render(); const q = document.getElementById('q'); q.focus(); q.setSelectionRange(pos, pos); return; }
   const li = e.target.closest('li[data-v]'); if (!li) return;
   const v = li.dataset.v, cur = data.prices[v]?.price ?? null, p = parse(e.target.value);
@@ -122,8 +161,22 @@ app.addEventListener('input', (e) => {
   const m = document.getElementById('msg'); m.className = ''; m.textContent = edits.size ? `${edits.size} change${edits.size > 1 ? 's' : ''} not saved yet` : 'All prices saved';
   document.getElementById('save').disabled = !edits.size;
 });
-app.addEventListener('change', (e) => { if (e.target.id === 'mine') { onlyMine = e.target.checked; render(); } });
+app.addEventListener('change', (e) => { if (e.target.id === 'mine') { onlyMine = e.target.checked; render(); } if (e.target.id === 'mitem') draftItem = e.target.value; });
 app.addEventListener('click', async (e) => {
+  const rp = e.target.closest('[data-reply]');
+  if (rp) { draftItem = rp.dataset.reply; const sel = document.getElementById('mitem'); if (sel) sel.value = draftItem; document.getElementById('mtext')?.focus(); return; }
+  if (e.target.id === 'msend') {
+    const mm = document.getElementById('mmsg');
+    if (!draft.trim()) { mm.textContent = 'Please type a message first.'; return; }
+    sending = true; e.target.disabled = true; mm.textContent = 'Sending…';
+    try {
+      const r = await api('POST', { act: 'message', text: draft, variantId: draftItem || null });
+      data.messages = r.messages; draft = ''; draftItem = ''; newFrom888 = 0; sending = false; render();
+      const m2 = document.getElementById('mmsg'); m2.className = 'msgnote ok'; m2.textContent = 'Sent. Thank you! 888 Grocery will see your message.';
+      const box = document.getElementById('msgs'); box.scrollTop = box.scrollHeight;
+    } catch (err) { sending = false; e.target.disabled = false; mm.className = 'msgnote bad'; mm.textContent = err.message; }
+    return;
+  }
   if (e.target.id !== 'save') return;
   const m = document.getElementById('msg');
   const list = [...edits].map(([variantId, price]) => ({ variantId, price: parse(price) }));
@@ -150,7 +203,13 @@ window.addEventListener('beforeunload', (e) => { if (edits.size) { e.preventDefa
 
 (async () => {
   if (!T) { app.innerHTML = '<div class="empty">Please open the link 888 Grocery sent you.</div>'; return; }
-  try { data = await api('GET'); render(); }
+  try {
+    data = await api('GET');
+    newFrom888 = (data.messages || []).filter((m) => m.owner && !m.seen).length;
+    render();
+    const box = document.getElementById('msgs'); if (box) box.scrollTop = box.scrollHeight;
+    if (location.hash === '#thread' || newFrom888) document.getElementById(location.hash === '#thread' ? 'thread' : 'countTop')?.scrollIntoView({ block: 'start' });
+  }
   catch (err) { app.innerHTML = `<div class="empty">${esc(err.message)}</div>`; }
 })();
 </script>
