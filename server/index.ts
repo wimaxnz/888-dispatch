@@ -20,6 +20,7 @@ import { locate } from './places.js';
 import { shopView, adminView } from './views.js';
 import { normalizePH, textsFor, manualText } from './sms.js';
 import { fromLazada, skuMap, lazadaStage, lazadaRawStatus, lazadaTracking, packReq, labelReq, rtsReq, packResult, rtsErrors } from './lazada.js';
+import { forwardLines, planJob, answerJob, supplierJob, jobTotal } from './forward.js';
 import { itemsFromProducts, buildPack, priceBatch, validateBatch, voucherCode, prefixFor, voucherState, packDeadline,
   voucherPackage, cleanRecipient, forecast, VOUCHER_DEFAULTS, roundTo10, splitAmount, voucherPayments, cleanBuyer, BATCH_PROP, voucherPhp, validateSelf, packForCard, giftCardCode } from './vouchers.js';
 
@@ -1140,12 +1141,96 @@ async function threadOf(supplierId: string) {
   return (data ?? []).map((m: any) => ({ id: m.id, owner: m.from_owner, body: m.body, v: m.variant_id, at: m.at, seen: m.seen_at }));
 }
 
+// ---------- Orders forwarded from the 888 hub to a supplier ----------
+async function jobsFor(supplierId: string) {
+  const since = new Date(Date.now() - 14 * 864e5).toISOString();
+  const { data, error } = await db.from('supplier_jobs').select('*').eq('supplier_id', supplierId).gte('created_at', since).order('created_at', { ascending: false }).limit(50);
+  if (error) { console.error('supplier_jobs', error); return []; } // the price list must keep working
+  if (!data?.length) return [];
+  const { d } = await readState();
+  return data.map((j: any) => supplierJob(j, d.orders.get(j.order_id)));
+}
+async function forwardInfo(orderId: string) {
+  const { d } = await readState();
+  const o = d.orders.get(orderId);
+  if (!o) return null;
+  const [singles, jobs, sup, pr] = await Promise.all([
+    singleItems(),
+    db.from('supplier_jobs').select('*').eq('order_id', orderId).order('created_at'),
+    db.from('suppliers').select('id, name, contact, active, link_token').order('created_at'),
+    db.from('supplier_prices').select('supplier_id, variant_id, price_php'),
+  ]);
+  if (jobs.error) throw jobs.error;
+  return { order: o, atHub: o.status === 'assigned' && !!d.shops.get(o.shopId)?.hub, jobs: jobs.data ?? [], suppliers: sup.data ?? [], prices: pr.data ?? [],
+    lines: forwardLines(d.need(o), singles, jobs.data ?? []) };
+}
+const forwardView = (f: any) => ({
+  canForward: f.atHub, lines: f.lines,
+  suppliers: f.suppliers.filter((s: any) => s.active).map((s: any) => ({ id: s.id, name: s.name, canText: !!(s.link_token && normalizePH(String(s.contact ?? ''))),
+    prices: Object.fromEntries(f.prices.filter((p: any) => p.supplier_id === s.id && f.lines.some((l: any) => l.variantId === p.variant_id)).map((p: any) => [p.variant_id, Number(p.price_php)])) })).filter((s: any) => Object.keys(s.prices).length),
+  jobs: f.jobs.map((j: any) => ({ id: j.id, supplier: f.suppliers.find((s: any) => s.id === j.supplier_id)?.name ?? 'Supplier', status: j.status, items: j.items, total: jobTotal(j.items), note: j.note, sms: j.sms, at: j.created_at })),
+});
+async function textSupplier(sup: any, ref: string, message: string) {
+  const to = normalizePH(String(sup.contact ?? ''));
+  if (!sup.link_token) return 'Not sent: no supplier link';
+  if (!to) return 'Not sent: no Philippine mobile number in Contact';
+  const [r] = await sendTexts([{ to, kind: 'supplier_job', ref, message }]);
+  return r?.ok ? 'sent' : `Not sent: ${String(r?.response ?? 'error').slice(0, 80)}`;
+}
+async function forwardOrder(b: any) {
+  const f = await forwardInfo(String(b.orderId ?? ''));
+  if (!f) return json({ error: 'Unknown order.' }, 400);
+  if (!f.atHub) return json({ error: 'Only an order waiting at the 888 hub can be forwarded.' }, 400);
+  const sup = f.suppliers.find((s: any) => s.id === String(b.supplierId ?? '') && s.active);
+  if (!sup) return json({ error: 'Choose a supplier.' }, 400);
+  const prices = new Map<string, number>(f.prices.filter((p: any) => p.supplier_id === sup.id).map((p: any) => [p.variant_id, Number(p.price_php)]));
+  const plan: any = planJob(f.lines, b.skus, prices);
+  if (plan.error) return json({ error: plan.error }, 400);
+  const { data: job, error } = await db.from('supplier_jobs').insert({ order_id: f.order.id, supplier_id: sup.id, items: plan.items,
+    deadline: new Date(f.order.deadline).toISOString(), note: cleanMsg(b.note).slice(0, 300) || null }).select('id').single();
+  if (error?.code === '23505') return json({ error: `${sup.name} still has to answer the first list for this order.` }, 409);
+  if (error) throw error;
+  const sms = await textSupplier(sup, job.id, `888 Grocery: May bagong order po na ipa-pack (${plan.items.length} items). Pakitingnan at pakisagot dito: ${SUPPLIER_PAGE}${sup.link_token}#jobs`);
+  await db.from('supplier_jobs').update({ sms }).eq('id', job.id);
+  return json({ ok: true, sms, forward: forwardView((await forwardInfo(f.order.id))!) });
+}
+async function cancelForward(b: any) {
+  const { data: job } = await db.from('supplier_jobs').update({ status: 'cancelled' }).eq('id', String(b.jobId ?? '')).in('status', ['sent', 'confirmed']).select('id, order_id, supplier_id').maybeSingle();
+  if (!job) return json({ error: 'It is already packed, declined or cancelled.' }, 409);
+  const { data: sup } = await db.from('suppliers').select('id, contact, link_token').eq('id', job.supplier_id).maybeSingle();
+  const sms = sup ? await textSupplier(sup, job.id, `888 Grocery: Cancelled na po ang order ${job.order_id}. Huwag na po i-pack. Pasensya na po.`) : null;
+  return json({ ok: true, sms, forward: forwardView((await forwardInfo(job.order_id))!) });
+}
+async function supplierJobAct(s: any, body: any) {
+  const { data: job } = await db.from('supplier_jobs').select('*').eq('id', String(body.jobId ?? '')).eq('supplier_id', s.id).maybeSingle();
+  if (!job) return json({ error: 'We could not find this order.' }, 400);
+  const { d } = await readState();
+  if (supplierJob(job, d.orders.get(job.order_id)).closed) return json({ error: 'This order is closed. Please do not pack it.' }, 409);
+  const at = new Date().toISOString();
+  let change: any;
+  if (body.act === 'jobAnswer') {
+    const a: any = answerJob(job, body.have);
+    if (a.error) return json({ error: a.error }, 400);
+    change = { items: a.items, status: a.status, answered_at: at };
+  } else {
+    if (job.status !== 'confirmed') return json({ error: 'Please answer which items you have first.' }, 409);
+    change = { status: 'packed', packed_at: at };
+  }
+  const { data: saved } = await db.from('supplier_jobs').update(change).eq('id', job.id).eq('status', job.status).select('id');
+  if (!saved?.length) return json({ error: 'This order just changed. Please open the page again.' }, 409);
+  const no = (change.items ?? []).filter((i: any) => i.have === false).length;
+  const what = change.status === 'packed' ? 'PACKED' : change.status === 'declined' ? 'has NONE of the items for' : no ? `is missing ${no} item${no > 1 ? 's' : ''} for` : 'has all items for';
+  await alertOwner([{ kind: 'owner', ref: job.order_id, message: `888: ${String(s.name).slice(0, 40)} ${what} order ${job.order_id}. ${ADMIN_URL}` }]);
+  return json({ ok: true, jobs: await jobsFor(s.id) });
+}
+
 async function onSupplier(req: Request, url: URL) {
   const body = req.method === 'POST' ? await req.json() : {};
   const token = String(body.t ?? url.searchParams.get('t') ?? '');
   if (!/^[0-9a-f]{40}$/.test(token)) return json({ error: 'This link is not valid. Ask 888 for a new one.' }, 403);
   const { data: s } = await db.from('suppliers').select('id, name, location, active').eq('token_hash', await sha256(token)).maybeSingle();
   if (!s || !s.active) return json({ error: 'This link is not valid. Ask 888 for a new one.' }, 403);
+  if (req.method === 'POST' && ['jobAnswer', 'jobPacked'].includes(body.act)) return await supplierJobAct(s, body);
   const items = await singleItems();
   if (req.method === 'POST' && body.act === 'message') {
     const text = cleanMsg(body.text);
@@ -1194,7 +1279,7 @@ async function onSupplier(req: Request, url: URL) {
   // The supplier has now seen 888's messages.
   if (messages.some((m) => m.owner && !m.seen)) await db.from('supplier_messages').update({ seen_at: new Date().toISOString() }).eq('supplier_id', s.id).eq('from_owner', true).is('seen_at', null);
   return json({
-    messages,
+    messages, jobs: await jobsFor(s.id),
     supplier: { name: s.name, location: s.location },
     items: items.map(({ sellPrice, ...i }) => i), // never show our selling price to a supplier
     prices: Object.fromEntries((mine ?? []).map((r: any) => [r.variant_id, {
@@ -1252,6 +1337,8 @@ async function onSupplierAdmin(req: Request, url: URL) {
       if (error) throw error;
       return json({ ok: true, sms, messages: await threadOf(sup.id) });
     }
+    if (b.act === 'forward') return await forwardOrder(b);
+    if (b.act === 'cancelForward') return await cancelForward(b);
     if (b.act === 'readThread') {
       await db.from('supplier_messages').update({ seen_at: new Date().toISOString() }).eq('supplier_id', String(b.supplierId ?? '')).eq('from_owner', false).is('seen_at', null);
       return json({ ok: true });
@@ -1263,6 +1350,10 @@ async function onSupplierAdmin(req: Request, url: URL) {
       return json({ ok: true });
     }
     return json({ error: 'Unknown action' }, 400);
+  }
+  if (url.searchParams.get('forward')) {
+    const f = await forwardInfo(url.searchParams.get('forward')!);
+    return f ? json(forwardView(f)) : json({ error: 'Unknown order.' }, 404);
   }
   if (url.searchParams.get('log')) {
     const { data } = await db.from('supplier_price_log').select('supplier_id, variant_id, old_php, new_php, at').order('id', { ascending: false }).limit(200);

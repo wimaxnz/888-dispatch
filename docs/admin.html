@@ -71,6 +71,11 @@ tr:last-child td { border-bottom: 0 } .r { text-align: right }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 }
 .items2 { margin: 6px 0 0; padding-left: 18px; font-size: 14px }
 @media (max-width: 900px) { .tiles { grid-template-columns: repeat(2, 1fr) } .two { grid-template-columns: 1fr } .rules { grid-template-columns: 1fr } }
+.fwd { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin: 12px 0; display: grid; gap: 10px }
+.fwd h4 { margin: 0 } .fwd ul { list-style: none; margin: 0; padding: 0 } .fwd li { padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px } .fwd li:first-child { border-top: 0 }
+.fwd li label { display: flex; gap: 8px; align-items: flex-start } .fwd li small { color: var(--muted) } .fwd input[type=checkbox] { width: 20px; height: 20px; flex: none }
+.fwd select, .fwd input[type=text] { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 9px; padding: 9px; background: var(--surface); font: inherit; font-size: 15px }
+.fwd .no { color: var(--bad); font-weight: 600 }
 </style>
 </head>
 <body>
@@ -232,6 +237,7 @@ function detail(o) {
       ${o.source !== 'lazada' && o.status !== 'cancelled' ? `<button class="btn small" data-print1="slips" data-id="${esc(o.id)}">Print address slip</button>` : ''}
       ${o.status === 'shipped' && o.source !== 'lazada' ? `<button class="btn small" data-act="deliver" data-id="${esc(o.id)}">Mark delivered</button>` : ''}
     </div>
+    ${forwardHtml(o)}
     <h4>What happened</h4>
     ${ev ? `<ol class="timeline">${ev.map((e) => `<li><time class="num">${when.format(new Date(e.at))}</time>${esc(say(e))}</li>`).join('')}</ol>` : '<p class="note">Loading…</p>'}
   </section>`;
@@ -250,8 +256,50 @@ function say(e) {
     to_hub: `To the 888 hub (${d.reason})`, direct_assigned: `Lazada order to ${shopName(d.shop)}`, order_cancelled: `Cancelled (${d.reason || ''})`, lazada_packed: `Packed in Lazada${d.tracking ? ` · J&T ${d.tracking}` : ''}`, hub_urgent: `To the 888 hub, urgent (${d.reason})`, hub_needs_stock: 'Hub stock not tracked yet' })[e.type] ?? e.type;
 }
 
+// ---------- Forward a hub order to a supplier for packing ----------
+// The supplier sees items, quantities and the deadline only: never the customer or our selling prices.
+let fwd = {}, fwdSup = {}, fwdSkip = {}, fwdNote = {};
+async function sadmin(method, body, query = '') {
+  const res = await fetch(`${API}/sadmin${query}`, { method, headers: { 'content-type': 'application/json', 'x-admin-key': KEY }, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({})); if (!res.ok) throw new Error(data.error || 'Something went wrong'); return data;
+}
+async function loadFwd(id) {
+  try { fwd[id] = await sadmin('GET', null, `?forward=${encodeURIComponent(id)}`); } catch (e) { fwd[id] = { error: e.message }; }
+  if (tab === 'orders' && !document.activeElement?.matches('input, select')) render();
+}
+const fwdHas = (s, l) => s.prices[l.variantId] != null && !l.refusedBy.includes(s.id); // has a price and hasn't said "Wala"
+const nItems = (n) => `${n} item${n === 1 ? '' : 's'}`;
+const fwdSupplier = (id) => { const f = fwd[id], free = (s) => f.lines.filter((l) => !l.heldBy && fwdHas(s, l)).length;
+  return f.suppliers.find((s) => s.id === fwdSup[id]) ?? [...f.suppliers].sort((a, b) => free(b) - free(a))[0]; };
+const fwdPicked = (id) => { const s = fwdSupplier(id); return s ? fwd[id].lines.filter((l) => !l.heldBy && fwdHas(s, l) && !fwdSkip[id]?.has(l.sku)) : []; };
+const JOB = { sent: 'Waiting for their answer', confirmed: 'Packing', packed: 'Packed', declined: 'Has none of the items', cancelled: 'Cancelled' };
+function forwardHtml(o) {
+  const f = fwd[o.id];
+  if (!f) return o.stage === 'hub' ? '<p class="note">Loading suppliers…</p>' : '';
+  if (f.error) return `<p class="note">Suppliers: ${esc(f.error)}</p>`;
+  const jobs = f.jobs.map((j) => { const no = j.items.filter((i) => i.have === false);
+    return `<div class="fwd"><h4>${esc(j.supplier)}: ${JOB[j.status]}</h4>
+      <div>${j.items.length - no.length} of ${j.items.length} items · their price ${peso(j.total)}${j.sms && j.sms !== 'sent' ? `<br><span class="no">Text ${esc(j.sms.replace(/^Not/, 'not'))}</span>. Please tell them yourself.` : ''}</div>
+      ${no.length && j.status !== 'cancelled' ? `<div><span class="no">They don't have:</span> ${no.map((i) => `${i.pieces} × ${esc(i.name)}`).join(', ')}</div>` : ''}
+      ${['sent', 'confirmed'].includes(j.status) ? `<div class="acts"><button class="btn small danger" data-act="fwdCancel" data-id="${esc(o.id)}" data-job="${esc(j.id)}">${confirmKey === 'fc' + j.id ? 'Tap again: cancel and text them' : 'Cancel this list'}</button></div>` : ''}</div>`; }).join('');
+  const open = f.lines.filter((l) => !l.heldBy);
+  if (!f.canForward || !open.length) return jobs + (f.canForward ? '<p class="note">Every item is with a supplier.</p>' : '');
+  const s = fwdSupplier(o.id);
+  if (!s) return jobs + `<p class="note">No supplier has a price for ${f.jobs.length ? 'the remaining' : 'these'} items, so please buy them: ${open.map((l) => `${l.qty} × ${esc(l.name)}`).join(', ')}</p>`;
+  const can = open.filter((l) => fwdHas(s, l)), not = open.filter((l) => !fwdHas(s, l)), n = fwdPicked(o.id).length;
+  return jobs + `<div class="fwd"><h4>Forward to supplier</h4>
+    <p class="note" style="margin:0">They pack and send the box to you. They see items and quantities only, never the customer.</p>
+    <select data-fwdsup="${esc(o.id)}" aria-label="Supplier">${f.suppliers.map((x) => `<option value="${esc(x.id)}" ${x.id === s.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+    <ul>${can.map((l) => `<li><label><input type="checkbox" data-fwdsku="${esc(l.sku)}" data-id="${esc(o.id)}" ${fwdSkip[o.id]?.has(l.sku) ? '' : 'checked'}><span><b class="num">${l.qty}×</b> ${esc(l.name)} <small>${l.pcs > 1 ? `${l.qty * l.pcs} pieces at ₱${s.prices[l.variantId]}` : `₱${s.prices[l.variantId]} each`}</small></span></label></li>`).join('')}</ul>
+    ${not.length ? `<div><span class="no">They can't supply (${not.length}):</span> ${not.map((l) => `${l.qty} × ${esc(l.name)}`).join(', ')}</div>` : ''}
+    <input type="text" maxlength="300" data-fwdnote="${esc(o.id)}" value="${esc(fwdNote[o.id] ?? '')}" placeholder="Note to supplier (no customer details)" aria-label="Note to supplier">
+    ${s.canText ? '' : '<div class="no">No mobile number saved for them, so no text will go out.</div>'}
+    <button class="btn primary" data-act="fwdSend" data-id="${esc(o.id)}" ${n ? '' : 'disabled'}>${confirmKey === 'fs' + o.id ? `Tap again: send ${nItems(n)} to ${esc(s.name)}` : `Forward ${nItems(n)}`}</button></div>`;
+}
+
 let board = 'topack', srcFilter = 'all';
 const picked = new Set();
+let shownOrder = null;
 function ordersView() {
   const inSrc = (o) => srcFilter === 'all' || (srcFilter === 'lazada' ? o.source === 'lazada' : o.source !== 'lazada');
   const inBoard = (o, b) => b === 'all' || o.board === b;
@@ -260,6 +308,8 @@ function ordersView() {
   for (const id of [...picked]) if (!list.some((o) => o.id === id)) picked.delete(id);
   const o = V.orders.find((x) => x.id === sel) || list[0];
   if (o && !events[o.id]) loadEvents(o.id);
+  if (o && fwd[o.id] === undefined) { fwd[o.id] = null; loadFwd(o.id); }
+  shownOrder = o?.id ?? null;
   const sel2 = list.filter((x) => picked.has(x.id)), lz = sel2.filter((x) => x.source === 'lazada'), web = sel2.filter((x) => x.source !== 'lazada');
   const count = (b) => V.orders.filter((x) => inSrc(x) && inBoard(x, b)).length;
   const hot = (b) => b === 'topack' && V.orders.some((x) => inSrc(x) && x.board === 'topack' && ['late', 'red'].includes(clockOf(x).level));
@@ -440,6 +490,15 @@ document.addEventListener('click', async (ev) => {
   if (a === 'tohub') { if (!twice('hub' + id)) return; await act({ act: 'tohub', orderId: id }, `${id} is now with the 888 hub`); delete events[id]; }
   if (a === 'lzLabel') { const w = labelTab(); const r = await act({ act: 'lzLabel', orderId: id }, 'Label ready'); showLabel(w, r?.ok ? r.label : null); delete events[id]; }
   if (a === 'lzRts') { if (!twice('rts' + id)) return; await act({ act: 'lzRts', orderId: id }, 'Ready to ship: J&T will pick it up'); delete events[id]; }
+  if (a === 'fwdSend' || a === 'fwdCancel') {
+    const job = b.dataset.job; if (!twice(a === 'fwdSend' ? 'fs' + id : 'fc' + job) || busy) return; busy = true;
+    try {
+      const r = await sadmin('POST', a === 'fwdSend' ? { act: 'forward', orderId: id, supplierId: fwdSupplier(id).id, skus: fwdPicked(id).map((l) => l.sku), note: fwdNote[id] ?? '' } : { act: 'cancelForward', jobId: job });
+      fwd[id] = r.forward; if (a === 'fwdSend') { delete fwdNote[id]; delete fwdSkip[id]; }
+      toast((a === 'fwdSend' ? 'Forwarded.' : 'Cancelled.') + (r.sms === 'sent' ? ' They got a text.' : ' No text went out, so please tell them.'));
+    } catch (e) { toast(e.message); } finally { busy = false; }
+    render(); return;
+  }
   if (a === 'hubship') await act({ act: 'hubship', orderId: id, tracking: 'HUB' }, 'Marked as shipped from the hub');
   if (a === 'deliver') await act({ act: 'deliver', orderId: id }, 'Marked as delivered');
   if (a === 'manualDone') await act({ act: 'manualDone', id }, 'Marked as handled');
@@ -467,7 +526,10 @@ document.addEventListener('submit', async (ev) => {
   if (f.id === 'ownerform') await act({ act: 'ownerPhone', phone: document.getElementById('o-phone').value }, 'Saved');
   if (f.id === 'payout') await act({ act: 'payoutRule', share: Number(document.getElementById('p-share').value) / 100, packingFee: Number(document.getElementById('p-fee').value) }, 'Shop pay saved');
 });
+document.addEventListener('input', (ev) => { if (ev.target.dataset.fwdnote) fwdNote[ev.target.dataset.fwdnote] = ev.target.value; });
 document.addEventListener('change', async (ev) => { const t = ev.target;
+  if (t.dataset.fwdsup) { fwdSup[t.dataset.fwdsup] = t.value; delete fwdSkip[t.dataset.fwdsup]; confirmKey = null; render(); return; }
+  if (t.dataset.fwdsku) { const x = fwdSkip[t.dataset.id] ??= new Set(); if (t.checked) x.delete(t.dataset.fwdsku); else x.add(t.dataset.fwdsku); confirmKey = null; render(); return; }
   if (t.dataset.pick) { if (t.checked) picked.add(t.dataset.pick); else picked.delete(t.dataset.pick); render(); return; }
   if (t.hasAttribute('data-pickall')) { for (const x of document.querySelectorAll('[data-pick]')) { if (t.checked) picked.add(x.dataset.pick); else picked.delete(x.dataset.pick); } render(); return; }
   if (t.dataset.rule) await act({ act: 'rule', path: t.dataset.rule, value: Number(t.value) }, 'Rule saved'); });
@@ -477,7 +539,7 @@ setInterval(() => {
   for (const el of document.querySelectorAll('[data-clock]')) { const o = V.orders.find((x) => x.id === el.dataset.clock); const c = o && clockOf(o); if (!c) continue;
     el.textContent = clockText(c); el.className = `clock num ${c.level} ${['red', 'late'].includes(c.level) ? 'blink' : ''}`; }
 }, 1000);
-setInterval(() => { if (KEY && !busy && !document.activeElement?.matches('input, select')) load(); }, 20000);
+setInterval(() => { if (KEY && !busy && !document.activeElement?.matches('input, select')) { load(); if (tab === 'orders' && shownOrder) loadFwd(shownOrder); } }, 20000);
 if (KEY) { document.getElementById('view').innerHTML = '<div class="empty"><b>Loading…</b></div>'; load(); } else loginView();
 </script>
 </body>

@@ -12,6 +12,7 @@
 <link rel="stylesheet" href="common.css">
 <style>
 .wrap { max-width: 760px }
+main { grid-template-columns: minmax(0, 1fr) } /* long item names must not push the page off a phone screen */
 .role { font: 700 13px var(--f-head); letter-spacing: .08em; text-transform: uppercase; color: #dcae5e }
 .tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center }
 .tools input[type=search] { flex: 1 1 220px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--surface); font-size: 15px; min-width: 0 }
@@ -41,7 +42,7 @@ li.warn .pin { border-color: #d97706; background: #fef3c7 }
 .bub small { display: block; color: var(--muted); font-size: 11.5px; margin-bottom: 2px; white-space: normal }
 .bub .about { display: block; font-size: 12.5px; font-weight: 600; color: var(--ink); margin-bottom: 3px }
 .bub button { all: unset; cursor: pointer; color: var(--gold); font-size: 12.5px; font-weight: 600; margin-top: 4px; display: inline-block }
-.compose { display: grid; gap: 8px; margin-top: 10px }
+.compose { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 10px }
 .compose textarea { width: 100%; min-height: 70px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font: inherit; font-size: 15px; background: var(--surface); resize: vertical; box-sizing: border-box }
 .compose select { border: 1px solid var(--line); border-radius: 10px; padding: 9px 10px; font: inherit; font-size: 14px; background: var(--surface); min-width: 0; max-width: 100% }
 .compose .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center } .compose .row select { flex: 1 1 200px }
@@ -57,6 +58,13 @@ li.warn .pin { border-color: #d97706; background: #fef3c7 }
 .count { background: var(--gold-soft); color: var(--ink); border-radius: 10px; padding: 10px 12px; font-size: 15px }
 .count.small { background: none; padding: 0; font-size: 13.5px; color: var(--ink) }
 @media (max-width: 420px) { .list li { grid-template-columns: 40px minmax(0, 1fr) 108px; gap: 8px } .list img, .list .ph { width: 40px; height: 40px } }
+.job { border: 2px solid var(--gold); border-radius: 14px; background: var(--surface); padding: 14px; margin-top: 14px }
+.job.off { border: 1px solid var(--line) } .job h3 { margin: 0 0 4px; font-size: 17px } .job p { margin: 4px 0 8px; font-size: 14.5px }
+.job ul { list-style: none; margin: 0; padding: 0 } .job li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--line) }
+.job li > span { flex: 1 1 180px; font-size: 15px } .job li b { font-size: 16px } .yn { display: flex; gap: 6px }
+.yn button { font: inherit; font-weight: 600; border: 1px solid var(--line); border-radius: 10px; padding: 9px 14px; background: var(--surface); cursor: pointer; min-height: 44px }
+.yn button[aria-pressed=true].y { background: var(--ok); color: #fff } .yn button[aria-pressed=true].n { background: var(--bad); color: #fff }
+.job .btn { width: 100%; margin-top: 10px } .job .err { color: var(--bad); font-weight: 600 }
 </style>
 </head>
 <body>
@@ -94,6 +102,29 @@ function threadHtml() {
 const unitWord = (i) => /^1 whole pack/i.test(i.unit || '') ? '1 whole pack' : '1 piece';
 const checkText = (i, dir) => `Please check: this looks too ${dir} for ${unitWord(i)}${i.pcs > 1 ? ` (not the pack of ${i.pcs})` : ''}.`;
 
+// ---------- Orders 888 asked this supplier to pack ----------
+const have = {}; let jobMsg = {}, jobBusy = false, packAsk = null;
+const jobName = (i) => `<b>${i.pieces} ×</b> ${esc(i.name)}${i.pack ? ' <small>(whole pack)</small>' : ''}`;
+function jobsHtml() {
+  const jobs = data.jobs || []; if (!jobs.length) return '';
+  return jobs.map((j) => {
+    const h = have[j.id] ??= {}, left = j.items.filter((i) => h[i.sku] === undefined).length;
+    const head = `<h3>Order ${esc(j.order)} · ${{ sent: 'New: please answer', confirmed: 'Please pack', packed: 'Packed. Salamat po!', declined: 'You said no', cancelled: 'Cancelled: do not pack' }[j.status]}</h3>`;
+    if (j.closed || !['sent', 'confirmed'].includes(j.status)) return `<section class="job off">${head}</section>`;
+    const due = j.deadline ? `<p>888 must ship it by <b>${when(j.deadline)}</b>.</p>` : '', note = j.note ? `<p>Note from 888: <b>${esc(j.note)}</b></p>` : '', err = jobMsg[j.id] ? `<p class="err">${esc(jobMsg[j.id])}</p>` : '';
+    if (j.status === 'sent') return `<section class="job">${head}${due}${note}<p>Do you have each item? / Meron po ba kayo?</p><ul>${j.items.map((i) => `<li><span>${jobName(i)}</span><span class="yn" style="flex:none"><button class="y" data-yn="1" data-job="${esc(j.id)}" data-sku="${esc(i.sku)}" aria-pressed="${h[i.sku] === true}">Meron</button><button class="n" data-yn="0" data-job="${esc(j.id)}" data-sku="${esc(i.sku)}" aria-pressed="${h[i.sku] === false}">Wala</button></span></li>`).join('')}</ul>${err}
+      <button class="btn primary" data-answer="${esc(j.id)}" ${left || jobBusy ? 'disabled' : ''}>${left ? `${left} item${left > 1 ? 's' : ''} left to answer` : 'Send answer to 888'}</button></section>`;
+    return `<section class="job">${head}${due}${note}<p>Put these in the box, then send it to 888 Grocery (Janet).</p><ul>${j.items.filter((i) => i.have).map((i) => `<li><span>${jobName(i)}</span></li>`).join('')}</ul>
+      <p>Total at your price: <b>₱${j.total.toLocaleString('en-PH', { minimumFractionDigits: 2 })}</b></p>${err}<button class="btn primary" data-packed="${esc(j.id)}" ${jobBusy ? 'disabled' : ''}>${packAsk === j.id ? 'Tap again: the box is packed' : 'Packed / Naka-pack na'}</button></section>`;
+  }).join('');
+}
+function drawJobs() { const el = document.getElementById('jobs'); if (el) el.innerHTML = jobsHtml(); }
+async function jobAct(id, body) {
+  if (jobBusy) return; jobBusy = true; delete jobMsg[id]; drawJobs();
+  try { data.jobs = (await api('POST', { jobId: id, ...body })).jobs; } catch (e) { jobMsg[id] = e.message; }
+  jobBusy = false; packAsk = null; drawJobs();
+}
+
 async function api(method, body) {
   const res = await fetch(`${API}/supplier${method === 'GET' ? '?t=' + encodeURIComponent(T) : ''}`, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify({ t: T, ...body }) : undefined });
   const j = await res.json().catch(() => ({}));
@@ -129,6 +160,7 @@ function render() {
       <div class="example">Example: <b>Mega Sardines 155g (10 pcs)</b> → type the price of <b>1 can</b>, not 10 cans.<br><b>SkyFlakes 25g x 24</b> → type the price of <b>1 whole pack</b> of 24.</div>
       <div class="count" id="countTop">${countText()}</div>
       ${newFrom888 ? `<a class="newq" href="#thread">💬 888 Grocery sent you ${newFrom888 > 1 ? newFrom888 + ' new messages' : 'a new message'}. Tap here to read and answer.</a>` : ''}</div>
+    <div id="jobs">${jobsHtml()}</div>
     <div class="tools" style="margin-top:14px"><input type="search" id="q" placeholder="Search items" value="${esc(filter)}" aria-label="Search items">
       <label><input type="checkbox" id="mine" ${onlyMine ? 'checked' : ''}> Only my priced items</label></div>
     ${groups.length ? groups.map((g) => `<section class="group"><h3>${esc(g)}</h3><ul class="list">${shown.filter((i) => i.group === g).map(row).join('')}</ul></section>`).join('') : '<div class="empty" style="margin-top:14px">No items match.</div>'}
@@ -163,6 +195,15 @@ app.addEventListener('input', (e) => {
 });
 app.addEventListener('change', (e) => { if (e.target.id === 'mine') { onlyMine = e.target.checked; render(); } if (e.target.id === 'mitem') draftItem = e.target.value; });
 app.addEventListener('click', async (e) => {
+  const jb = e.target.closest('[data-yn],[data-answer],[data-packed]');
+  if (jb) {
+    const x = jb.dataset;
+    if (x.yn) { have[x.job][x.sku] = x.yn === '1'; drawJobs(); }
+    else if (x.answer) await jobAct(x.answer, { act: 'jobAnswer', have: have[x.answer] });
+    else if (packAsk !== x.packed) { packAsk = x.packed; drawJobs(); }
+    else await jobAct(x.packed, { act: 'jobPacked' });
+    return;
+  }
   const rp = e.target.closest('[data-reply]');
   if (rp) { draftItem = rp.dataset.reply; const sel = document.getElementById('mitem'); if (sel) sel.value = draftItem; document.getElementById('mtext')?.focus(); return; }
   if (e.target.id === 'msend') {
@@ -208,7 +249,8 @@ window.addEventListener('beforeunload', (e) => { if (edits.size) { e.preventDefa
     newFrom888 = (data.messages || []).filter((m) => m.owner && !m.seen).length;
     render();
     const box = document.getElementById('msgs'); if (box) box.scrollTop = box.scrollHeight;
-    if (location.hash === '#thread' || newFrom888) document.getElementById(location.hash === '#thread' ? 'thread' : 'countTop')?.scrollIntoView({ block: 'start' });
+    if (location.hash === '#jobs' && data.jobs?.length) document.getElementById('jobs').scrollIntoView({ block: 'start' });
+    else if (location.hash === '#thread' || newFrom888) document.getElementById(location.hash === '#thread' ? 'thread' : 'countTop')?.scrollIntoView({ block: 'start' });
   }
   catch (err) { app.innerHTML = `<div class="empty">${esc(err.message)}</div>`; }
 })();
