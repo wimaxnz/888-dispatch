@@ -20,6 +20,7 @@ import { locate } from './places.js';
 import { shopView, adminView } from './views.js';
 import { normalizePH, textsFor, manualText } from './sms.js';
 import { fromLazada, skuMap, lazadaStage, lazadaRawStatus, lazadaTracking, packReq, labelReq, rtsReq, packResult, rtsErrors } from './lazada.js';
+import { cleanTracking, alreadyEmailed, trackingEmail, shopifyPlan } from './tracking.js';
 import { forwardLines, planJob, answerJob, supplierJob, jobTotal } from './forward.js';
 import { itemsFromProducts, buildPack, priceBatch, validateBatch, voucherCode, prefixFor, voucherState, packDeadline,
   voucherPackage, cleanRecipient, forecast, VOUCHER_DEFAULTS, roundTo10, splitAmount, voucherPayments, cleanBuyer, BATCH_PROP, voucherPhp, validateSelf, packForCard, giftCardCode } from './vouchers.js';
@@ -390,6 +391,11 @@ async function onAdmin(req: Request, url: URL) {
     const { d, extra, now } = await readState();
     return json({ result, view: aview(d, extra, now) });
   }
+  if (body.act === 'track') {
+    const result = await trackOrder(body);
+    const { d, extra, now } = await readState();
+    return json({ result, view: aview(d, extra, now) });
+  }
   let link: string | null = null;
   if (body.act === 'addShop' || body.act === 'newLink') link = newToken();
   const out: any = await withState(({ d, extra, now }) => {
@@ -479,6 +485,81 @@ async function onAdmin(req: Request, url: URL) {
     out.result.link = link;
   }
   return json(out);
+}
+
+// ---------- Tracking number for a website order ----------
+// One box in the portal does it all: saves the number, marks the order shipped, emails the customer,
+// and marks it fulfilled in Shopify. Each part reports on its own, so one failing never hides the others,
+// and the same number is never emailed twice.
+async function trackOrder(body: any) {
+  const t: any = cleanTracking(body);
+  if (!t.ok) return t;
+  const id = String(body.orderId ?? '');
+  const start: any = await withState(({ d, now }) => {
+    const o = d.orders.get(id);
+    if (!o || o.source === 'lazada') return { ok: false, reason: 'This box is for website orders only.' };
+    if (!['assigned', 'shipped'].includes(o.status)) return { ok: false, reason: 'This order cannot be shipped right now.' };
+    if (o.status === 'assigned') {
+      if (!d.shops.get(o.shopId)?.hub) return { ok: false, reason: 'A partner shop is sending this order, so the shop adds the number.' };
+      const r = d.ship(o.id, o.shopId, t.tracking, now);
+      if (!r.ok) return r;
+    } else if (o.tracking !== t.tracking) d.log(now, 'tracking_changed', { order: o.id, tracking: t.tracking });
+    const email = !alreadyEmailed(o, t.tracking, now), changed = o.track?.email?.state === 'sent' && o.track.email.tracking !== t.tracking;
+    o.tracking = t.tracking; o.courier = t.courier;
+    o.track = { ...(o.track ?? {}), url: t.url, ...(email ? { email: { tracking: t.tracking, at: now, state: 'sending' } } : {}) };
+    return { ok: true, email, changed, shopifyId: o.shopifyId ?? null, partial: o.dropped.length > 0 };
+  });
+  if (!start.ok) return start;
+  const { data: row } = start.shopifyId ? await db.from('shopify_orders').select('payload').eq('shopify_id', start.shopifyId).maybeSingle() : { data: null };
+  const p = row?.payload;
+
+  let mail: any = { ok: true, skipped: true };
+  if (start.email) {
+    const to = String(p?.email || p?.contact_email || p?.customer?.email || '').trim();
+    if (!EMAIL_RE.test(to)) mail = { ok: false, response: 'No email address on this order' };
+    else {
+      const m = trackingEmail({ first: String(p?.customer?.first_name || p?.billing_address?.first_name || '').trim().slice(0, 40), orderId: id, courier: t.courier, numbers: t.numbers, url: t.url, changed: start.changed });
+      const html = mailFrame(`
+      <p style="margin:0 0 14px">${escH(m.hi)}</p><p style="margin:0 0 18px">${escH(m.open)}</p>
+      <p style="margin:0 0 18px;padding:14px 16px;background:#f6f1ea;border-radius:8px">${m.label} (${escH(m.courier)})<br><b style="font-size:18px">${m.numbers.map(escH).join('<br>')}</b></p>
+      <a href="${escH(m.url)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Track your parcel</a>
+      <p style="margin:0 0 14px">${escH(m.wait)}</p><p style="margin:0 0 14px">${escH(m.end)}</p><p style="margin:0">Warm wishes,<br>888 Grocery</p>`);
+      mail = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `track-${id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
+    }
+  }
+  const shop = await shopifyTracking(start, t);
+  return await withState(({ d, now }) => {
+    const o = d.orders.get(id);
+    if (o && o.tracking === t.tracking) {
+      if (start.email) o.track.email = { tracking: t.tracking, at: now, state: mail.ok ? 'sent' : 'failed', ...(mail.ok ? {} : { error: String(mail.response).slice(0, 160) }) };
+      o.track.shopify = { at: now, ...shop };
+    }
+    return { ok: true, emailed: mail.ok && !mail.skipped, emailFailed: !mail.ok, shopify: shop };
+  });
+}
+// Marks the order fulfilled in Shopify with the same number. Silent there: the customer already gets our email.
+async function shopifyTracking(start: any, t: any): Promise<{ ok: boolean; error?: string }> {
+  if (!start.shopifyId) return { ok: false, error: 'This order is not from Shopify.' };
+  if (start.partial) return { ok: false, error: 'Some items were not sent, so please mark this one in Shopify by hand.' };
+  const trackingInfo = { company: t.courier, ...(t.numbers.length > 1 ? { numbers: t.numbers, urls: t.numbers.map(() => t.url) } : { number: t.numbers[0], url: t.url }) };
+  const problem = (j: any, name?: string) => j?.errors?.[0]?.message || (typeof j?.errors === 'string' ? j.errors : '') || (name ? j?.data?.[name]?.userErrors?.map((e: any) => e.message).join('; ') : '');
+  try {
+    const q = await shopifyGql('query($id: ID!) { order(id: $id) { fulfillments(first: 20) { id status trackingInfo { number } } fulfillmentOrders(first: 20) { nodes { id status } } } }', { id: `gid://shopify/Order/${start.shopifyId}` });
+    if (problem(q) || !q?.data?.order) throw new Error(problem(q) || 'order not found');
+    const plan = shopifyPlan(q.data.order, t.tracking);
+    for (const fid of plan.create) {
+      const j = await shopifyGql('mutation($f: FulfillmentInput!) { fulfillmentCreate(fulfillment: $f) { fulfillment { id } userErrors { message } } }', { f: { lineItemsByFulfillmentOrder: [{ fulfillmentOrderId: fid }], notifyCustomer: false, trackingInfo } });
+      if (problem(j, 'fulfillmentCreate')) throw new Error(problem(j, 'fulfillmentCreate'));
+    }
+    for (const id of plan.update) {
+      const j = await shopifyGql('mutation($id: ID!, $t: FulfillmentTrackingInput!) { fulfillmentTrackingInfoUpdate(fulfillmentId: $id, trackingInfoInput: $t, notifyCustomer: false) { fulfillment { id } userErrors { message } } }', { id, t: trackingInfo });
+      if (problem(j, 'fulfillmentTrackingInfoUpdate')) throw new Error(problem(j, 'fulfillmentTrackingInfoUpdate'));
+    }
+    return { ok: true };
+  } catch (e) {
+    const msg = String((e as Error).message ?? e).slice(0, 160);
+    return { ok: false, error: /access denied|access scope|no Shopify access|permission/i.test(msg) ? 'The portal is not allowed to change orders in Shopify yet.' : msg };
+  }
 }
 
 // ---------- Company gift vouchers ----------
@@ -892,7 +973,7 @@ const mailFrame = (inner: string) => `<div style="background:#f6f1ea;padding:24p
     <div style="background:#4a2e1c;color:#fff;padding:18px 24px;font-size:20px;font-weight:bold">888 Grocery</div>
     <div style="padding:24px">${inner}</div>
   </div></div>`;
-async function resendEmail(o: { to: string; subject: string; html: string; text: string; replyTo?: string; ref?: string }) {
+async function resendEmail(o: { to: string; subject: string; html: string; text: string; replyTo?: string; ref?: string; from?: string; bcc?: string[] }) {
   const key = await secret('resend_api_key');
   let ok = false, response = '';
   if (!key || key.startsWith('PASTE-')) response = 'No Resend key yet';
@@ -900,7 +981,7 @@ async function resendEmail(o: { to: string; subject: string; html: string; text:
     try {
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ from: '888 Grocery <gifts@mail.888grocery.com>', reply_to: o.replyTo || 'hello@888grocery.com', to: [o.to], subject: o.subject, html: o.html, text: o.text }),
+        body: JSON.stringify({ from: o.from || '888 Grocery <gifts@mail.888grocery.com>', reply_to: o.replyTo || 'hello@888grocery.com', to: [o.to], ...(o.bcc ? { bcc: o.bcc } : {}), subject: o.subject, html: o.html, text: o.text }),
       });
       response = (await res.text()).slice(0, 500);
       ok = res.ok;

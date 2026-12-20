@@ -74,7 +74,7 @@ tr:last-child td { border-bottom: 0 } .r { text-align: right }
 .fwd { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin: 12px 0; display: grid; gap: 10px }
 .fwd h4 { margin: 0 } .fwd ul { list-style: none; margin: 0; padding: 0 } .fwd li { padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px } .fwd li:first-child { border-top: 0 }
 .fwd li label { display: flex; gap: 8px; align-items: flex-start } .fwd li small { color: var(--muted) } .fwd input[type=checkbox] { width: 20px; height: 20px; flex: none }
-.fwd select, .fwd input[type=text] { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 9px; padding: 9px; background: var(--surface); font: inherit; font-size: 15px }
+.fwd select, .fwd input[type=text], .fwd input[type=url] { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 9px; padding: 9px; background: var(--surface); font: inherit; font-size: 15px }
 .fwd .no { color: var(--bad); font-weight: 600 }
 </style>
 </head>
@@ -229,7 +229,7 @@ function detail(o) {
     ${o.items?.length ? `<h4>Items to pack</h4><ul class="items2">${o.items.map((i) => `<li><b class="num">${i.qty}×</b> ${esc(i.name)}</li>`).join('')}</ul>` : ''}
     <div class="acts">
       ${['find', 'buy', 'pack'].includes(o.stage) ? `<button class="btn small danger" data-act="tohub" data-id="${esc(o.id)}">${confirmKey === 'hub' + o.id ? 'Tap again: send to hub' : 'Send to 888 hub'}</button>` : ''}
-      ${o.stage === 'hub' && o.status === 'assigned' && o.source !== 'lazada' ? `<button class="btn small primary" data-act="hubship" data-id="${esc(o.id)}">Hub: mark shipped</button>` : ''}
+      ${o.stage === 'hub' && o.status === 'assigned' && o.source !== 'lazada' ? `<button class="btn small" data-act="hubship" data-id="${esc(o.id)}">${confirmKey === 'hs' + o.id ? 'Tap again: the customer gets no email' : 'Shipped without a tracking number'}</button>` : ''}
       ${o.source === 'lazada' && o.status === 'assigned' ? `<button class="btn small ${o.lazada?.labelAt ? '' : 'primary'}" data-act="lzLabel" data-id="${esc(o.id)}">${o.lazada?.labelAt ? 'Print label again' : 'Print J&amp;T label'}</button>
         <button class="btn small ${o.lazada?.labelAt ? 'primary' : ''}" data-act="lzRts" data-id="${esc(o.id)}" ${o.lazada?.packageIds?.length ? '' : 'disabled'}>${confirmKey === 'rts' + o.id ? 'Tap again: label is on the box' : 'Ready for J&amp;T pickup'}</button>` : ''}
       ${o.source === 'lazada' && o.status === 'shipped' && o.lazada?.packageIds?.length ? `<button class="btn small" data-act="lzLabel" data-id="${esc(o.id)}">Reprint J&amp;T label</button>` : ''}
@@ -237,6 +237,7 @@ function detail(o) {
       ${o.source !== 'lazada' && o.status !== 'cancelled' ? `<button class="btn small" data-print1="slips" data-id="${esc(o.id)}">Print shipping label</button>` : ''}
       ${o.status === 'shipped' && o.source !== 'lazada' ? `<button class="btn small" data-act="deliver" data-id="${esc(o.id)}">Mark delivered</button>` : ''}
     </div>
+    ${trackHtml(o)}
     ${forwardHtml(o)}
     <h4>What happened</h4>
     ${ev ? `<ol class="timeline">${ev.map((e) => `<li><time class="num">${when.format(new Date(e.at))}</time>${esc(say(e))}</li>`).join('')}</ol>` : '<p class="note">Loading…</p>'}
@@ -251,9 +252,30 @@ function say(e) {
     accepted_without: `${shopName(d.shop)} accepted without ${d.missing?.join(', ')} (paid ${peso(d.payout)})`,
     buyer_refund: `Buyer chose a refund (${peso(d.refund)})`, buyer_later: `Buyer chose to get the rest later: ${d.followUp}`,
     sourced: `${shopName(d.shop)} has all items`, cant_source: `${shopName(d.shop)} couldn't get the items`, sourcing_missed: `${shopName(d.shop)} didn't confirm items: strike`,
-    item_dropped: `Removed ${d.item}; refund ${peso(d.refund)}`, customer_notified: 'Buyer to be asked: refund or send later', shipped: `Shipped · ${d.tracking}`,
+    item_dropped: `Removed ${d.item}; refund ${peso(d.refund)}`, customer_notified: 'Buyer to be asked: refund or send later', shipped: `Shipped · ${d.tracking}`, tracking_changed: `Tracking number changed to ${d.tracking}`,
     payout_payable: `Delivered · ${peso(d.amount)} owed to ${shopName(d.shop)}`, deadline_missed: `${shopName(d.shop)} missed the deadline: not paid, strike`,
     to_hub: `To the 888 hub (${d.reason})`, direct_assigned: `Lazada order to ${shopName(d.shop)}`, order_cancelled: `Cancelled (${d.reason || ''})`, lazada_packed: `Packed in Lazada${d.tracking ? ` · J&T ${d.tracking}` : ''}`, hub_urgent: `To the 888 hub, urgent (${d.reason})`, hub_needs_stock: 'Hub stock not tracked yet' })[e.type] ?? e.type;
+}
+
+// ---------- Tracking number (website orders) ----------
+// Saves the number, marks the order shipped, emails the customer and updates Shopify, all from one button.
+const COURIERS = ['J&T Express', 'LBC Express', 'Ninja Van', 'Flash Express', '2GO Express', 'AP Cargo'];
+let trk = {}, trkOpen = null;
+const trkOf = (o) => trk[o.id] ??= { courier: o.courier && !COURIERS.includes(o.courier) ? 'other' : o.courier ?? '', other: o.courier && !COURIERS.includes(o.courier) ? o.courier : '', tracking: o.tracking === 'HUB' ? '' : o.tracking ?? '', link: '' };
+function trackHtml(o) {
+  if (o.source === 'lazada' || !((o.stage === 'hub' && o.status === 'assigned') || o.status === 'shipped')) return '';
+  const sent = o.track?.email?.state === 'sent', done = o.status === 'shipped' && o.track, mailBad = done && !sent, shopBad = done && o.track.shopify && !o.track.shopify.ok;
+  const state = done ? `<div class="status ${mailBad ? 'bad' : 'ok'}"><b>${esc(o.courier)} · ${esc(o.tracking)}</b>${sent ? 'Customer emailed.' : `The customer has NOT been emailed. ${esc(o.track.email?.error ?? '')}`}${
+    o.track.shopify?.ok ? ' Shopify updated.' : ''}</div>${shopBad ? `<p class="note">Shopify not updated: ${esc(o.track.shopify.error)} Please mark the order fulfilled there, and untick "send shipment details".</p>` : ''}` : '';
+  if (done && !mailBad && trkOpen !== o.id) return `<h4>Tracking number</h4>${state}<div class="acts"><button class="btn small" data-act="trkEdit" data-id="${esc(o.id)}">Change the number</button></div>`;
+  const f = trkOf(o), at = `data-id="${esc(o.id)}"`;
+  return `<h4>Tracking number</h4>${state}<div class="fwd">
+    <label class="field">Courier<select data-trk="courier" ${at}><option value="">Choose</option>${COURIERS.map((c) => `<option ${f.courier === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}<option value="other" ${f.courier === 'other' ? 'selected' : ''}>Other courier</option></select></label>
+    ${f.courier === 'other' ? `<label class="field">Courier name<input type="text" maxlength="40" data-trk="other" ${at} value="${esc(f.other)}"></label>` : ''}
+    <label class="field">Tracking number<input type="text" maxlength="300" autocapitalize="characters" autocomplete="off" spellcheck="false" data-trk="tracking" ${at} value="${esc(f.tracking)}" placeholder="From the courier receipt"></label>
+    <p class="note" style="margin:0">More than one box? Put a comma between the numbers.</p>
+    <details ${f.link ? 'open' : ''}><summary class="note">Add a tracking link (not needed)</summary><input type="url" maxlength="290" data-trk="link" ${at} value="${esc(f.link)}" placeholder="https://" aria-label="Tracking link"></details>
+    <button class="btn primary" data-act="track" ${at}>${confirmKey === 'tr' + o.id ? `Tap again: email ${esc(f.tracking.trim())} to the customer` : 'Save and email the customer'}</button></div>`;
 }
 
 // ---------- Forward a hub order to a supplier for packing ----------
@@ -498,6 +520,17 @@ document.addEventListener('click', async (ev) => {
     } catch (e) { toast(e.message); } finally { busy = false; }
     render(); return;
   }
+  if (a === 'trkEdit') { trkOpen = id; delete trk[id]; render(); return; }
+  if (a === 'track') {
+    const f = trk[id] ?? {}, courier = f.courier === 'other' ? f.other : f.courier;
+    if (!courier?.trim()) { toast('Choose the courier first.'); return; }
+    if (!f.tracking?.trim()) { toast('Type the tracking number first.'); return; }
+    if (!twice('tr' + id)) return;
+    const r = await act({ act: 'track', orderId: id, courier, tracking: f.tracking, link: f.link });
+    if (r?.ok) { trkOpen = null; delete trk[id]; toast(r.emailFailed ? 'Saved, but the email did not go out.' : r.emailed ? 'Saved. The customer has been emailed.' : 'Saved. The customer already had this number.'); }
+    delete events[id]; render(); loadEvents(id); return;
+  }
+  if (a === 'hubship' && !twice('hs' + id)) return;
   if (a === 'hubship') await act({ act: 'hubship', orderId: id, tracking: 'HUB' }, 'Marked as shipped from the hub');
   if (a === 'deliver') await act({ act: 'deliver', orderId: id }, 'Marked as delivered');
   if (a === 'manualDone') await act({ act: 'manualDone', id }, 'Marked as handled');
@@ -525,8 +558,11 @@ document.addEventListener('submit', async (ev) => {
   if (f.id === 'ownerform') await act({ act: 'ownerPhone', phone: document.getElementById('o-phone').value }, 'Saved');
   if (f.id === 'payout') await act({ act: 'payoutRule', share: Number(document.getElementById('p-share').value) / 100, packingFee: Number(document.getElementById('p-fee').value) }, 'Shop pay saved');
 });
+document.addEventListener('input', (ev) => { const k = ev.target.dataset.trk; if (k && k !== 'courier') { (trk[ev.target.dataset.id] ??= {})[k] = ev.target.value;
+  if (confirmKey === 'tr' + ev.target.dataset.id) { confirmKey = null; const b = document.querySelector('[data-act="track"]'); if (b) b.textContent = 'Save and email the customer'; } } });
 document.addEventListener('input', (ev) => { if (ev.target.dataset.fwdnote) fwdNote[ev.target.dataset.fwdnote] = ev.target.value; });
 document.addEventListener('change', async (ev) => { const t = ev.target;
+  if (t.dataset.trk === 'courier') { (trk[t.dataset.id] ??= {}).courier = t.value; confirmKey = null; render(); return; }
   if (t.dataset.fwdsup) { fwdSup[t.dataset.fwdsup] = t.value; delete fwdSkip[t.dataset.fwdsup]; confirmKey = null; render(); return; }
   if (t.dataset.fwdsku) { const x = fwdSkip[t.dataset.id] ??= new Set(); if (t.checked) x.delete(t.dataset.fwdsku); else x.add(t.dataset.fwdsku); confirmKey = null; render(); return; }
   if (t.dataset.pick) { if (t.checked) picked.add(t.dataset.pick); else picked.delete(t.dataset.pick); render(); return; }

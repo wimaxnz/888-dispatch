@@ -37,7 +37,7 @@ class Q {
 globalThis.__db = { from: (t) => new Q(t), rpc: async () => ({ data: null, error: null }) };
 globalThis.__outside = [];
 const realFetch = globalThis.fetch;
-globalThis.fetch = async (u, o) => (/^http:\/\/(localhost|127\.0\.0\.1)/.test(String(u)) ? realFetch(u, o) : (globalThis.__outside.push({ url: String(u), body: String(o?.body ?? '') }), new Response('[{"status":"Queued"}]', { status: 200 })));
+globalThis.fetch = async (u, o) => (/^http:\/\/(localhost|127\.0\.0\.1)/.test(String(u)) ? realFetch(u, o) : (globalThis.__outside.push({ url: String(u), body: String(o?.body ?? '') }), globalThis.__reply?.(String(u), String(o?.body ?? ''))) || (new Response('[{"status":"Queued"}]', { status: 200 })));
 let handler; globalThis.Deno = { env: { get: () => 'x' }, serve: (h) => { handler = h; } };
 registerHooks({ resolve(spec, ctx, next) {
   if (spec.startsWith('npm:@supabase')) return { url: 'data:text/javascript,export const createClient=()=>globalThis.__db', shortCircuit: true };
@@ -65,7 +65,7 @@ export async function seed() {
 await import(pathToFileURL(new URL('../server/index.ts', import.meta.url).pathname.replace(/^\/(\w:)/, '$1')).href);
 export const call = async (path, { key, body } = {}) => { const res = await handler(new Request(`http://x/api${path}`, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', ...(key ? { 'x-admin-key': key } : {}) }, body: body ? JSON.stringify(body) : undefined })); return { status: res.status, ...(await res.json()) }; };
 if (process.argv[1]?.endsWith('local-server.mjs')) {
-  await seed();
+  await seed(); T.shopify_orders = [{ shopify_id: 1, payload: { email: 'buyer@example.com', customer: { first_name: 'Ana' } } }]; T.app_secrets.push({ name: 'resend_api_key', value: 'fake' });
   http.createServer(async (q, s) => {
     const u = new URL(q.url, 'http://localhost:8791');
     if (/\.(html|css|png|js)$/.test(u.pathname)) { try { const f = readFileSync(new URL('../docs' + u.pathname, import.meta.url)); s.writeHead(200, { 'content-type': { html: 'text/html; charset=utf-8', css: 'text/css', png: 'image/png', js: 'text/javascript' }[u.pathname.split('.').pop()] }); return s.end(f); } catch { s.writeHead(404); return s.end(); } }

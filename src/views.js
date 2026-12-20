@@ -85,7 +85,7 @@ export function adminView(d, extra, now) {
       dropped: o.dropped.map((x) => `${x.qty} × ${x.name}`), lines: o.lines ?? [], status: o.status,
       shippedAt: o.shippedAt ?? null, deliveredAt: o.deliveredAt ?? null, locatedBy: o.locatedBy ?? null,
       source: o.source ?? 'shopify', lazada: o.lazada ?? null, cancelledAt: o.cancelledAt ?? null,
-      items: d.need(o).map((n) => ({ sku: n.sku, name: n.name, qty: n.qty, contents: (o.lines ?? []).find((l) => l.title === n.name && l.contents)?.contents ?? null })), courier: o.courier ?? null, note: o.note ?? '',
+      items: d.need(o).map((n) => ({ sku: n.sku, name: n.name, qty: n.qty, contents: (o.lines ?? []).find((l) => l.title === n.name && l.contents)?.contents ?? null })), courier: o.courier ?? null, track: o.track ?? null, note: o.note ?? '',
     };
   }).sort((a, b) => b.paidAt - a.paidAt);
   const shops = [...d.shops.values()].map((s) => {
