@@ -234,7 +234,7 @@ function detail(o) {
         <button class="btn small ${o.lazada?.labelAt ? 'primary' : ''}" data-act="lzRts" data-id="${esc(o.id)}" ${o.lazada?.packageIds?.length ? '' : 'disabled'}>${confirmKey === 'rts' + o.id ? 'Tap again: label is on the box' : 'Ready for J&amp;T pickup'}</button>` : ''}
       ${o.source === 'lazada' && o.status === 'shipped' && o.lazada?.packageIds?.length ? `<button class="btn small" data-act="lzLabel" data-id="${esc(o.id)}">Reprint J&amp;T label</button>` : ''}
       ${o.status !== 'cancelled' ? `<button class="btn small" data-print1="pack" data-id="${esc(o.id)}">Print packing list</button>` : ''}
-      ${o.source !== 'lazada' && o.status !== 'cancelled' ? `<button class="btn small" data-print1="slips" data-id="${esc(o.id)}">Print address slip</button>` : ''}
+      ${o.source !== 'lazada' && o.status !== 'cancelled' ? `<button class="btn small" data-print1="slips" data-id="${esc(o.id)}">Print shipping label</button>` : ''}
       ${o.status === 'shipped' && o.source !== 'lazada' ? `<button class="btn small" data-act="deliver" data-id="${esc(o.id)}">Mark delivered</button>` : ''}
     </div>
     ${forwardHtml(o)}
@@ -320,7 +320,7 @@ function ordersView() {
     ${sel2.length ? `<div class="bulk"><b>${sel2.length} selected</b>
       <button class="btn small" data-print="pick">Print pick list</button><button class="btn small" data-print="pack">Print packing lists</button>
       ${lz.length ? `<button class="btn small" data-print="labels">Print J&amp;T labels (${lz.length} Lazada)</button>` : ''}
-      ${web.length ? `<button class="btn small" data-print="slips">Print address slips (${web.length} website)</button>` : ''}</div>` : ''}
+      ${web.length ? `<button class="btn small" data-print="slips">Print shipping labels (${web.length} website)</button>` : ''}</div>` : ''}
     ${list.length ? `<ul class="rows">${list.map((x) => `<li><div class="row" aria-current="${o && x.id === o.id}">
       <input type="checkbox" data-pick="${esc(x.id)}" ${picked.has(x.id) ? 'checked' : ''} aria-label="Select ${esc(x.id)}">
       <button class="what" data-open="${esc(x.id)}"><span class="src ${x.source === 'lazada' ? '' : 'web'}">${x.source === 'lazada' ? 'Lazada' : 'Website'}</span> <span class="num">${esc(x.id)}</span>
@@ -331,7 +331,7 @@ function ordersView() {
     ${o ? detail(o) : '<section class="card"><div class="empty">Lazada and website orders appear here.</div></section>'}</div>`;
 }
 
-// ---------- Printing: pick list, packing lists, address slips (website orders until the J&T account is ready) ----------
+// ---------- Printing: pick list, packing lists, A6 shipping labels for website orders (label.js) ----------
 function printDoc(title, body) {
   const w = window.open('', '_blank'); if (!w) { toast('Allow pop-ups to print'); return; }
   w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>
@@ -357,10 +357,9 @@ function printPacking(list) {
     <table><thead><tr><th></th><th>Item</th><th>Qty</th></tr></thead><tbody>${o.items.map((i) => `<tr><td style="width:24px"><span class="box"></span></td><td>${esc(i.name)}${i.contents?.length ? `<br><small>= ${i.contents.map(([q, n]) => `${q * i.qty} × ${esc(n)}`).join(', ')}</small>` : ''}</td><td class="q">${i.qty}</td></tr>`).join('')}</tbody></table>
     ${o.dropped?.length ? `<p><b>Do not pack:</b> ${o.dropped.map(esc).join(', ')}</p>` : ''}<p>Packed by: ____________ &nbsp; Checked by: ____________</p></div>`).join(''));
 }
-function printSlips(list) {
-  printDoc('Address slips', list.map((o) => { const r = o.recipient || {}; return `<div class="sheet slip"><div>FROM: 888 Grocery</div><hr>
-    <div>TO:</div><div class="big">${esc(r.name)}</div><div>${esc(r.phone)}</div><div>${esc(r.address)}, ${esc(r.city)}${r.province ? ', ' + esc(r.province) : ''} ${esc(r.zip || '')}</div><hr>
-    <div>Order <b>${esc(o.id)}</b> · ${o.items.reduce((t, i) => t + i.qty, 0)} items</div>${o.note ? `<div>Note: ${esc(o.note)}</div>` : ''}</div>`; }).join(''));
+async function printSlips(list) {
+  if (!list.length) return;
+  try { (await import('./label.js')).openLabels(list, toast); } catch { toast('Could not open the label. Check your internet.'); }
 }
 
 function shopsView() {
