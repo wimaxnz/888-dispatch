@@ -21,6 +21,7 @@ import { shopView, adminView } from './views.js';
 import { normalizePH, textsFor, manualText } from './sms.js';
 import { fromLazada, skuMap, lazadaStage, lazadaRawStatus, lazadaTracking, packReq, labelReq, rtsReq, packResult, rtsErrors } from './lazada.js';
 import { cleanTracking, alreadyEmailed, trackingEmail, shopifyPlan } from './tracking.js';
+import { CARRIERS, numbersOf, isWatched, needsCheck, toRegister, readTrack, parcelState, planReview, reviewDue, reviewEmail } from './parcels.js';
 import { forwardLines, planJob, answerJob, supplierJob, jobTotal } from './forward.js';
 import { itemsFromProducts, buildPack, priceBatch, validateBatch, voucherCode, prefixFor, voucherState, packDeadline,
   voucherPackage, cleanRecipient, forecast, VOUCHER_DEFAULTS, roundTo10, splitAmount, voucherPayments, cleanBuyer, BATCH_PROP, voucherPhp, validateSelf, packForCard, giftCardCode } from './vouchers.js';
@@ -420,7 +421,8 @@ async function onAdmin(req: Request, url: URL) {
         d.toHub(o, now, 'sent by admin', true);
       } break;
       case 'hubship': r = o ? d.ship(o.id, 'hub', String(body.tracking ?? 'HUB').slice(0, 60), now) : { ok: false }; break;
-      case 'deliver': r = o ? d.deliver(o.id, now) : { ok: false }; break;
+      case 'deliver': r = o ? d.deliver(o.id, now) : { ok: false }; if (r.ok) planReview(o, now); break;
+      case 'reviewSkip': if (o?.review && ['waiting', 'failed'].includes(o.review.state)) o.review = { state: 'skipped', at: now }; else r = { ok: false, reason: 'That email has already gone out.' }; break;
       case 'pay': {
         const list = [...d.orders.values()].filter((x: any) => x.payout?.shop === body.shopId && x.payout.status === 'payable');
         const amount = list.reduce((t: number, x: any) => t + x.payout.amount, 0);
@@ -506,7 +508,8 @@ async function trackOrder(body: any) {
     } else if (o.tracking !== t.tracking) d.log(now, 'tracking_changed', { order: o.id, tracking: t.tracking });
     const email = !alreadyEmailed(o, t.tracking, now), changed = o.track?.email?.state === 'sent' && o.track.email.tracking !== t.tracking;
     o.tracking = t.tracking; o.courier = t.courier;
-    o.track = { ...(o.track ?? {}), url: t.url, ...(email ? { email: { tracking: t.tracking, at: now, state: 'sending' } } : {}) };
+    const same = o.track?.watch && numbersOf(o).every((n) => o.track.watch.registered?.includes(n));
+    o.track = { ...(o.track ?? {}), watch: same ? o.track.watch : { registered: [], status: {} }, url: t.url, ...(email ? { email: { tracking: t.tracking, at: now, state: 'sending' } } : {}) };
     return { ok: true, email, changed, shopifyId: o.shopifyId ?? null, partial: o.dropped.length > 0 };
   });
   if (!start.ok) return start;
@@ -523,7 +526,7 @@ async function trackOrder(body: any) {
       <p style="margin:0 0 14px">${escH(m.hi)}</p><p style="margin:0 0 18px">${escH(m.open)}</p>
       <p style="margin:0 0 18px;padding:14px 16px;background:#f6f1ea;border-radius:8px">${m.label} (${escH(m.courier)})<br><b style="font-size:18px">${m.numbers.map(escH).join('<br>')}</b></p>
       <a href="${escH(m.url)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Track your parcel</a>
-      <p style="margin:0 0 14px">${escH(m.wait)}</p><p style="margin:0 0 14px">${escH(m.end)}</p><p style="margin:0">Warm wishes,<br>888 Grocery</p>`);
+      <p style="margin:0 0 14px">${escH(m.wait)}</p><p style="margin:0 0 14px">${escH(m.photo)}</p><p style="margin:0 0 14px">${escH(m.end)}</p><p style="margin:0">Warm wishes,<br>888 Grocery</p>`);
       mail = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `track-${id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
     }
   }
@@ -559,6 +562,81 @@ async function shopifyTracking(start: any, t: any): Promise<{ ok: boolean; error
   } catch (e) {
     const msg = String((e as Error).message ?? e).slice(0, 160);
     return { ok: false, error: /access denied|access scope|no Shopify access|permission/i.test(msg) ? 'The portal is not allowed to change orders in Shopify yet.' : msg };
+  }
+}
+
+// ---------- Following the parcel (17TRACK), then the thank-you email ----------
+async function track17(path: string, key: string, items: any[]) {
+  const res = await fetch(`https://api.17track.net/track/v2.4/${path}`, { method: 'POST', headers: { 'content-type': 'application/json', '17token': key }, body: JSON.stringify(items) });
+  const j = await res.json().catch(() => null);
+  if (!res.ok || !j?.data || j.data.errors?.length) throw new Error(`17TRACK: ${String(j?.data?.errors?.[0]?.message ?? `HTTP ${res.status}`).slice(0, 120)}`);
+  return j.data;
+}
+async function followParcels() {
+  const { d: peek, now: t0 } = await readState();
+  if (![...peek.orders.values()].some((o: any) => needsCheck(o, t0))) return;
+  const key = await secret('track17_key');
+  if (!key || key.startsWith('PASTE')) return;
+  // Claim first (checkedAt), so two ticks never ask twice.
+  const jobs: any[] = await withState(({ d, now }) => [...d.orders.values()].filter((o: any) => needsCheck(o, now)).slice(0, 10).map((o: any) => {
+    o.track.watch = { registered: [], status: {}, ...(o.track.watch ?? {}), checkedAt: now };
+    return { id: o.id, tracking: o.tracking, numbers: numbersOf(o), fresh: toRegister(o), carrier: (CARRIERS as any)[o.courier] };
+  }));
+  const asItem = (number: string, j: any) => ({ number, ...(j.carrier ? { carrier: j.carrier } : {}) });
+  const alerts: any[] = [];
+  for (const j of jobs) {
+    let error = ''; const registered: string[] = [], status: any = {};
+    try {
+      if (j.fresh.length) {
+        const r = await track17('register', key, j.fresh.map((n: string) => ({ ...asItem(n, j), tag: j.id })));
+        for (const a of r.accepted ?? []) registered.push(a.number);
+        for (const x of r.rejected ?? []) if (x.error?.code === -18019901) registered.push(x.number); else error = String(x.error?.message ?? 'number refused').slice(0, 140);
+      }
+      const known = j.numbers.filter((n: string) => registered.includes(n) || !j.fresh.includes(n));
+      if (known.length) for (const a of (await track17('gettrackinfo', key, known.map((n: string) => asItem(n, j)))).accepted ?? []) status[a.number] = readTrack(a.track_info);
+    } catch (e) { error = String((e as Error).message ?? e).slice(0, 140); }
+    const alert: any = await withState(({ d, now }) => {
+      const o = d.orders.get(j.id);
+      if (!o || !isWatched(o) || o.tracking !== j.tracking) return null; // delivered by hand or number changed meanwhile
+      const w = o.track.watch;
+      w.registered = [...new Set([...w.registered, ...registered])]; w.status = { ...w.status, ...status }; w.error = error || null;
+      const p = parcelState(o);
+      if (p.delivered) { if (d.deliver(o.id, now).ok) { w.auto = true; planReview(o, now); d.log(now, 'courier_delivered', { order: o.id }); } return null; }
+      if (p.key && w.told !== p.key) { w.told = p.key; return `888: order ${o.id} needs a look. ${p.problem}`.slice(0, 300); }
+      if (!p.key) w.told = null;
+      if (error && w.toldError !== error) { w.toldError = error; return `888: cannot follow the parcel for order ${o.id}. ${error}`; }
+      return null;
+    });
+    if (alert) alerts.push({ kind: 'owner', ref: j.id, message: alert });
+  }
+  await alertOwner(alerts);
+}
+async function sendReviewEmails() {
+  const { d: peek, now: t0 } = await readState();
+  if (![...peek.orders.values()].some((o: any) => reviewDue(o, t0))) return;
+  const jobs: any[] = await withState(({ d, now }) => [...d.orders.values()].filter((o: any) => reviewDue(o, now)).slice(0, 5).map((o: any) => {
+    o.review = { ...o.review, state: 'sending', at: now, tries: (o.review.tries ?? 0) + 1 };
+    return { id: o.id, shopifyId: o.shopifyId };
+  }));
+  for (const j of jobs) {
+    const { data: row } = await db.from('shopify_orders').select('payload').eq('shopify_id', j.shopifyId).maybeSingle();
+    const p = row?.payload, to = String(p?.email || p?.contact_email || p?.customer?.email || '').trim().toLowerCase();
+    let state = 'sent', error = '';
+    if (!EMAIL_RE.test(to)) { state = 'skipped'; error = 'No email address on this order'; }
+    else {
+      const { data: before } = await db.from('sms_log').select('ref').eq('to_number', to).eq('message', reviewEmail({ first: '', orderId: '' }).subject).eq('ok', true).limit(1);
+      if (before?.length) { state = 'skipped'; error = 'This customer was already asked before'; }
+      else {
+        const m = reviewEmail({ first: String(p?.customer?.first_name || p?.billing_address?.first_name || '').trim().slice(0, 40), orderId: j.id });
+        const para = (x: string) => `<p style="margin:0 0 16px">${escH(x)}</p>`;
+        const html = mailFrame(`${para(m.hi)}${para(m.parts[0])}${para(m.parts[1])}
+      <a href="${escH(m.link)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Write a Google review</a>
+      ${para(m.parts[2])}${para(m.parts[3])}<p style="margin:0">Warm wishes,<br>888 Grocery</p>`);
+        const r = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `review-${j.id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
+        if (!r.ok) { state = 'failed'; error = String(r.response).slice(0, 140); }
+      }
+    }
+    await withState(({ d, now }) => { const o = d.orders.get(j.id); if (o) o.review = { ...o.review, state, at: now, error: error || null }; });
   }
 }
 
@@ -1505,6 +1583,8 @@ async function onCatalogRefresh(req: Request) {
 async function onTick(req: Request) {
   if (!same(req.headers.get('x-cron-key'), await secret('cron_key'))) return json({ error: 'no' }, 403);
   const n = await withState(({ d, now }) => { const b = d.events.length; d.tick(now); return d.events.length - b; });
+  try { await followParcels(); } catch (e) { console.error('parcels', e); }
+  try { await sendReviewEmails(); } catch (e) { console.error('review emails', e); }
   try { await emailPendingVoucherBuyers(); } catch (e) { console.error('voucher emails', e); }
   return json({ ok: true, events: n });
 }

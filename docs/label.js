@@ -47,7 +47,7 @@ export function drawLabel(canvas, o, box, boxes) {
 
 const css = `#lbl888{position:fixed;inset:0;z-index:99;background:#f4efe8;color:#222;overflow:auto;padding:16px;font:16px/1.4 Arial,sans-serif}
 #lbl888 .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;max-width:560px;margin:0 auto 12px} #lbl888 button{font-size:16px;padding:11px 15px;border-radius:9px;border:1px solid #4a2e1c;background:#fff;color:#4a2e1c}
-#lbl888 button.main{background:#4a2e1c;color:#fff} #lbl888 input{font-size:18px;width:64px;padding:8px} #lbl888 .num{min-width:52px;font-weight:700} #lbl888 .num[aria-pressed=true]{background:#4a2e1c;color:#fff}
+#lbl888 button.main{background:#4a2e1c;color:#fff} #lbl888 input{font-size:18px;width:64px;padding:8px;background:#fff;color:#222;border:1px solid #4a2e1c;border-radius:9px;color-scheme:light} #lbl888 .num{min-width:52px;font-weight:700} #lbl888 .num[aria-pressed=true]{background:#4a2e1c;color:#fff}
 #lbl888 img{display:block;width:min(100%,360px);margin:0 auto 14px;border:1px solid #999;background:#fff}
 @media print{@page{size:100mm 150mm;margin:0} html,body{margin:0!important;padding:0!important;background:#fff!important} body>*:not(#lbl888){display:none!important}
 #lbl888{position:static;padding:0;background:#fff;overflow:visible} #lbl888 .bar{display:none} #lbl888 img{width:100mm;height:150mm;border:0;margin:0;break-after:page;break-inside:avoid} #lbl888 img:last-child{break-after:auto}}`;

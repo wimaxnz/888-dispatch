@@ -237,7 +237,7 @@ function detail(o) {
       ${o.source !== 'lazada' && o.status !== 'cancelled' ? `<button class="btn small" data-print1="slips" data-id="${esc(o.id)}">Print shipping label</button>` : ''}
       ${o.status === 'shipped' && o.source !== 'lazada' ? `<button class="btn small" data-act="deliver" data-id="${esc(o.id)}">Mark delivered</button>` : ''}
     </div>
-    ${trackHtml(o)}
+    ${trackHtml(o)}${parcelHtml(o)}
     ${forwardHtml(o)}
     <h4>What happened</h4>
     ${ev ? `<ol class="timeline">${ev.map((e) => `<li><time class="num">${when.format(new Date(e.at))}</time>${esc(say(e))}</li>`).join('')}</ol>` : '<p class="note">Loading…</p>'}
@@ -252,7 +252,7 @@ function say(e) {
     accepted_without: `${shopName(d.shop)} accepted without ${d.missing?.join(', ')} (paid ${peso(d.payout)})`,
     buyer_refund: `Buyer chose a refund (${peso(d.refund)})`, buyer_later: `Buyer chose to get the rest later: ${d.followUp}`,
     sourced: `${shopName(d.shop)} has all items`, cant_source: `${shopName(d.shop)} couldn't get the items`, sourcing_missed: `${shopName(d.shop)} didn't confirm items: strike`,
-    item_dropped: `Removed ${d.item}; refund ${peso(d.refund)}`, customer_notified: 'Buyer to be asked: refund or send later', shipped: `Shipped · ${d.tracking}`, tracking_changed: `Tracking number changed to ${d.tracking}`,
+    item_dropped: `Removed ${d.item}; refund ${peso(d.refund)}`, customer_notified: 'Buyer to be asked: refund or send later', shipped: `Shipped · ${d.tracking}`, courier_delivered: 'The courier says it was delivered', tracking_changed: `Tracking number changed to ${d.tracking}`,
     payout_payable: `Delivered · ${peso(d.amount)} owed to ${shopName(d.shop)}`, deadline_missed: `${shopName(d.shop)} missed the deadline: not paid, strike`,
     to_hub: `To the 888 hub (${d.reason})`, direct_assigned: `Lazada order to ${shopName(d.shop)}`, order_cancelled: `Cancelled (${d.reason || ''})`, lazada_packed: `Packed in Lazada${d.tracking ? ` · J&T ${d.tracking}` : ''}`, hub_urgent: `To the 888 hub, urgent (${d.reason})`, hub_needs_stock: 'Hub stock not tracked yet' })[e.type] ?? e.type;
 }
@@ -276,6 +276,20 @@ function trackHtml(o) {
     <p class="note" style="margin:0">More than one box? Put a comma between the numbers.</p>
     <details ${f.link ? 'open' : ''}><summary class="note">Add a tracking link (not needed)</summary><input type="url" maxlength="290" data-trk="link" ${at} value="${esc(f.link)}" placeholder="https://" aria-label="Tracking link"></details>
     <button class="btn primary" data-act="track" ${at}>${confirmKey === 'tr' + o.id ? `Tap again: email ${esc(f.tracking.trim())} to the customer` : 'Save and email the customer'}</button></div>`;
+}
+
+// What the courier says, and the thank-you email that follows the delivery.
+const PARCEL = { NotFound: 'No courier update yet', InfoReceived: 'Waiting for the courier', InTransit: 'On the way', AvailableForPickup: 'Ready for pickup at the courier branch', OutForDelivery: 'Out for delivery today',
+  DeliveryFailure: 'Delivery attempt failed', Delivered: 'Delivered', Exception: 'Problem with the parcel', Expired: 'No courier update for a long time' };
+function parcelHtml(o) {
+  if (o.source === 'lazada') return '';
+  const w = o.track?.watch, list = w ? Object.entries(w.status ?? {}) : [], r = o.review;
+  const seen = list.map(([n, t]) => { const bad = t.back || ['DeliveryFailure', 'Exception', 'Expired'].includes(t.status);
+    return `<div class="status ${bad ? 'bad' : t.status === 'Delivered' ? 'ok' : 'info'}"><b>Courier says: ${esc(t.back ? 'Coming back to us' : PARCEL[t.status] ?? t.status)}</b>${esc(t.text)}${t.at ? ` · ${when.format(new Date(t.at))}` : ''}${list.length > 1 ? ` · ${esc(n)}` : ''}</div>`; }).join('');
+  const err = w?.error && o.status === 'shipped' ? `<p class="note">${esc(w.error)}</p>` : '';
+  const mail = !r ? '' : `<p class="note">${{ waiting: `Thank-you email with the Google review link goes out ${when.format(r.due)}.`, sending: 'Sending the thank-you email…', sent: `Thank-you email sent ${when.format(r.at)}.`,
+    failed: `Thank-you email did not go out: ${esc(r.error)}`, skipped: `No thank-you email. ${esc(r.error ?? '')}` }[r.state] ?? ''}</p>${['waiting', 'failed'].includes(r.state) ? `<div class="acts"><button class="btn small" data-act="reviewSkip" data-id="${esc(o.id)}">Don't send the thank-you email</button></div>` : ''}`;
+  return seen + err + mail;
 }
 
 // ---------- Forward a hub order to a supplier for packing ----------
@@ -532,6 +546,7 @@ document.addEventListener('click', async (ev) => {
   }
   if (a === 'hubship' && !twice('hs' + id)) return;
   if (a === 'hubship') await act({ act: 'hubship', orderId: id, tracking: 'HUB' }, 'Marked as shipped from the hub');
+  if (a === 'reviewSkip') await act({ act: 'reviewSkip', orderId: id }, 'The thank-you email will not be sent');
   if (a === 'deliver') await act({ act: 'deliver', orderId: id }, 'Marked as delivered');
   if (a === 'manualDone') await act({ act: 'manualDone', id }, 'Marked as handled');
   if (a === 'lazadaWarehouse') { await act({ act: 'lazadaWarehouse', shopId: shop, code: document.getElementById(`wh-${shop}`).value }, 'Lazada warehouse saved'); }

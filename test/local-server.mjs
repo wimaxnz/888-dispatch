@@ -18,6 +18,7 @@ class Q {
   select(_c, o) { if (o?.head) this.head = true; return this; } insert(v) { this.op = 'insert'; this.v = v; return this; } update(v) { this.op = 'update'; this.v = v; return this; }
   upsert(v) { this.op = 'insert'; this.v = v; return this; } delete() { this.op = 'delete'; return this; }
   eq(k, v) { this.f.push((r) => r[k] === v); return this; } in(k, v) { this.f.push((r) => v.includes(r[k])); return this; }
+  not(k, _op, v) { this.f.push((r) => (r[k] ?? null) !== v); return this; }
   gte(k, v) { this.f.push((r) => r[k] >= v); return this; } is(k, v) { this.f.push((r) => (r[k] ?? null) === v); return this; }
   order(k, o) { this.o = [k, o?.ascending === false ? -1 : 1]; return this; } limit(n) { this.n = n; return this; }
   single() { this.one = true; return this; } maybeSingle() { this.one = true; return this; }
@@ -63,7 +64,7 @@ export async function seed() {
   return { sku: items.map(([t]) => `v:${V(t)}`) };
 }
 await import(pathToFileURL(new URL('../server/index.ts', import.meta.url).pathname.replace(/^\/(\w:)/, '$1')).href);
-export const call = async (path, { key, body } = {}) => { const res = await handler(new Request(`http://x/api${path}`, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', ...(key ? { 'x-admin-key': key } : {}) }, body: body ? JSON.stringify(body) : undefined })); return { status: res.status, ...(await res.json()) }; };
+export const call = async (path, { key, body, cron } = {}) => { const res = await handler(new Request(`http://x/api${path}`, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', ...(key ? { 'x-admin-key': key } : {}), ...(cron ? { 'x-cron-key': 'cron' } : {}) }, body: body ? JSON.stringify(body) : undefined })); return { status: res.status, ...(await res.json()) }; };
 if (process.argv[1]?.endsWith('local-server.mjs')) {
   await seed(); T.shopify_orders = [{ shopify_id: 1, payload: { email: 'buyer@example.com', customer: { first_name: 'Ana' } } }]; T.app_secrets.push({ name: 'resend_api_key', value: 'fake' });
   http.createServer(async (q, s) => {
