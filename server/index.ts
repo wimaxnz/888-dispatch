@@ -22,6 +22,7 @@ import { normalizePH, textsFor, manualText } from './sms.js';
 import { fromLazada, skuMap, lazadaStage, lazadaRawStatus, lazadaTracking, packReq, labelReq, rtsReq, packResult, rtsErrors } from './lazada.js';
 import { cleanTracking, alreadyEmailed, trackingEmail, shopifyPlan } from './tracking.js';
 import { CARRIERS, numbersOf, isWatched, needsCheck, toRegister, readTrack, parcelState, planReview, reviewDue, reviewEmail, headsDue, headsEmail } from './parcels.js';
+import { shipMail } from './shipmail.js';
 import { forwardLines, planJob, answerJob, supplierJob, jobTotal } from './forward.js';
 import { itemsFromProducts, buildPack, priceBatch, validateBatch, voucherCode, prefixFor, voucherState, packDeadline,
   voucherPackage, cleanRecipient, forecast, VOUCHER_DEFAULTS, roundTo10, splitAmount, voucherPayments, cleanBuyer, BATCH_PROP, voucherPhp, validateSelf, packForCard, giftCardCode } from './vouchers.js';
@@ -522,11 +523,7 @@ async function trackOrder(body: any) {
     if (!EMAIL_RE.test(to)) mail = { ok: false, response: 'No email address on this order' };
     else {
       const m = trackingEmail({ first: String(p?.customer?.first_name || p?.billing_address?.first_name || '').trim().slice(0, 40), orderId: id, courier: t.courier, numbers: t.numbers, url: t.url, changed: start.changed });
-      const html = mailFrame(`
-      <p style="margin:0 0 14px">${escH(m.hi)}</p><p style="margin:0 0 18px">${escH(m.open)}</p>
-      <p style="margin:0 0 18px;padding:14px 16px;background:#f6f1ea;border-radius:8px">${m.label} (${escH(m.courier)})<br><b style="font-size:18px">${m.numbers.map(escH).join('<br>')}</b></p>
-      <a href="${escH(m.url)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Track your parcel</a>
-      <p style="margin:0 0 14px">${escH(m.wait)}</p><p style="margin:0;font-size:13px;color:#6b625a">${escH(m.auto)}</p>`);
+      const html = shipMail(m.mail);
       mail = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `track-${id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
     }
   }
@@ -622,11 +619,8 @@ async function sendHeadsUp(h: any) {
   const p = row?.payload, to = String(p?.email || p?.contact_email || p?.customer?.email || '').trim().toLowerCase();
   let r: any = { ok: false, response: 'No email address on this order' };
   if (EMAIL_RE.test(to)) {
-    const m = headsEmail({ first: String(p?.customer?.first_name || p?.billing_address?.first_name || '').trim().slice(0, 40), orderId: h.id, url: h.url });
-    const para = (x: string) => `<p style="margin:0 0 16px">${escH(x)}</p>`;
-    const html = mailFrame(`${para(m.hi)}${m.parts.map(para).join('')}
-      <a href="${escH(m.url)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Track your parcel</a>
-      <p style="margin:0;font-size:13px;color:#6b625a">${escH(m.auto)}</p>`);
+    const m = headsEmail({ first: String(p?.customer?.first_name || p?.billing_address?.first_name || '').trim().slice(0, 40), orderId: h.id, url: h.url, numbers: h.tracking.split(', ') });
+    const html = shipMail(m.mail);
     r = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `arriving-${h.id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
   }
   await withState(({ d, now }) => { const o = d.orders.get(h.id); if (o?.heads?.tracking === h.tracking) o.heads = { ...o.heads, state: r.ok ? 'sent' : 'failed', at: now, error: r.ok ? null : String(r.response).slice(0, 140) }; });
@@ -648,10 +642,7 @@ async function sendReviewEmails() {
       const { data: sent } = await db.from('sms_log').select('ref').eq('to_number', to).eq('ok', true);
       const ask = !(sent ?? []).some((x: any) => String(x.ref ?? '').startsWith('review-'));
       const m = reviewEmail({ first: String(p?.customer?.first_name || p?.billing_address?.first_name || '').trim().slice(0, 40), orderId: j.id, ask });
-      const para = (x: string) => `<p style="margin:0 0 16px">${escH(x)}</p>`;
-      const html = mailFrame(`${para(m.hi)}${para(m.open)}${para(m.photo)}${ask ? `${para(m.review)}
-      <a href="${escH(m.link)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Write a Google review</a>` : ''}
-      ${para(m.end)}<p style="margin:0">Thank you,<br>888 Grocery</p>`);
+      const html = shipMail(m.mail);
       const r = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `${ask ? 'review' : 'delivered'}-${j.id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
       if (!r.ok) { state = 'failed'; error = String(r.response).slice(0, 140); }
     }

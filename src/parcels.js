@@ -35,7 +35,7 @@ export function parcelState(o) {
 // "Arriving today" goes once per tracking number, when the courier says a box is out for delivery. A failed send is tried again twice.
 export const headsDue = (o) => !!o.shopifyId && numbersOf(o).some((n) => { const t = o.track?.watch?.status?.[n]; return t?.status === 'OutForDelivery' && !t.back; })
   && (o.heads?.tracking !== o.tracking || (o.heads.state === 'failed' && o.heads.tries < 3));
-export function headsEmail({ first, orderId, url }) {
+export function headsEmail({ first, orderId, url, numbers = [] }) {
   const hi = first ? `Hi ${first},` : 'Hello,';
   const parts = [
     `Your order #${orderId} is out for delivery and should arrive today.`,
@@ -43,7 +43,9 @@ export function headsEmail({ first, orderId, url }) {
     'If the box looks damaged, reply to this email with the photos and we will help.',
   ];
   const auto = 'This is an automatic message from 888 Grocery.';
-  return { subject: `Order #${orderId} should arrive today`, hi, parts, auto, url, text: `${hi}\n\n${parts.join('\n\n')}\n\nTrack your parcel: ${url}\n\n${auto}\n` };
+  return { subject: `Order #${orderId} should arrive today`,
+    mail: { step: 2, title: 'Arriving today', hi, before: parts, auto, rows: [['Order', `#${orderId}`], ['Tracking number', numbers, true]], button: { url, label: 'Track your parcel' } },
+    text: `${hi}\n\n${parts.join('\n\n')}\n\nTrack your parcel: ${url}\n\n${auto}\n` };
 }
 
 // Every delivered website order gets one "delivered" email. Each customer is asked for a Google review once, whoever they are:
@@ -58,6 +60,8 @@ export function reviewEmail({ first, orderId, ask = true }) {
   const photo = 'Did your family take photos of the box when it arrived? Please reply and send them to us. The outside of the box is all we need.';
   const review = ask ? 'If you have a minute, a Google review really helps our small shop.' : '';
   const end = 'If anything wasn\'t right, please tell us so we can fix it.';
-  return { subject: `Order #${orderId} has been delivered`, hi, open, photo, review, end, link: REVIEW_LINK,
-    text: `${hi}\n\n${open}\n\n${photo}\n\n${ask ? `${review}\nWrite a Google review: ${REVIEW_LINK}\n\n` : ''}${end}\n\nThank you,\n888 Grocery\n` };
+  const auto = 'This is an automatic message from 888 Grocery. Need help? Just reply.';
+  return { subject: `Order #${orderId} has been delivered`,
+    mail: { step: 3, title: 'Your order has been delivered', hi, before: [open, photo, ...(ask ? [review] : [])], auto, after: [end], button: ask ? { url: REVIEW_LINK, label: 'Write a Google review' } : null },
+    text: `${hi}\n\n${open}\n\n${photo}\n\n${ask ? `${review}\nWrite a Google review: ${REVIEW_LINK}\n\n` : ''}${end}\n\n${auto}\n` };
 }

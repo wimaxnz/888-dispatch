@@ -37,6 +37,8 @@ export function trackingEmail({ first, orderId, courier, numbers, url, changed }
   return {
     subject: changed ? `Correct tracking number for order #${orderId}` : `Order #${orderId} is on its way: tracking number`,
     hi, open, wait, auto, label, numbers, courier, url,
+    mail: { step: 1, title: changed ? 'Your correct tracking number' : 'Your order is on its way', hi, before: [open], auto, after: [wait], button: { url, label: 'Track your parcel' },
+      rows: [['Order', `#${orderId}`], ['Courier', courier], [label, numbers, true]] },
     text: `${hi}\n\n${open}\n\nCourier: ${courier}\n${label}: ${numbers.join(', ')}\nTrack your parcel: ${url}\n\n${wait}\n\n${auto}\n`,
   };
 }
