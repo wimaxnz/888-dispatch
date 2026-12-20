@@ -26,18 +26,18 @@ function trackLink(courier, numbers) {
 export const alreadyEmailed = (o, tracking, now) => o.track?.email?.tracking === tracking
   && (o.track.email.state === 'sent' || (o.track.email.state === 'sending' && now - o.track.email.at < 60000));
 
+// A plain system notice: the number, the button, nothing else. Photos and reviews are asked for in later emails (parcels.js).
 export function trackingEmail({ first, orderId, courier, numbers, url, changed }) {
-  const many = numbers.length > 1, hi = first ? `Hi ${first},` : 'Hello,';
+  const hi = first ? `Hi ${first},` : 'Hello,', label = numbers.length > 1 ? 'Tracking numbers' : 'Tracking number';
   const open = changed
-    ? `Here is the correct tracking number for your order #${orderId}. Please use this one instead of the number we sent before. Sorry for the mix-up!`
-    : `Good news: your order #${orderId} is on its way! The courier is ${courier}.`;
-  const wait = 'It can take a day or so before the courier shows the first update, so please don\'t worry if nothing appears right away.';
-  const photo = 'When the box arrives, we\'d love to see a photo or video of the big moment!';
-  const end = 'If you have any questions, just reply to this email. Thank you for letting us be part of your family\'s day!';
+    ? `Here is the correct tracking number for your order #${orderId}. Please ignore the one we sent before.`
+    : `Just a heads-up: your order #${orderId} is on its way.`;
+  const wait = 'The first update can take a day or so to show.';
+  const auto = 'This is an automatic message from 888 Grocery. Need help? Just reply.';
   return {
-    subject: changed ? `Correct tracking number for your 888 Grocery order #${orderId}` : `Your 888 Grocery order #${orderId} is on its way`,
-    hi, open, wait, photo, end, label: many ? 'Your tracking numbers' : 'Your tracking number', numbers, courier, url,
-    text: `${hi}\n\n${open}\n\n${many ? 'Your tracking numbers' : 'Your tracking number'} (${courier}): ${numbers.join(', ')}\nTrack your parcel: ${url}\n\n${wait}\n\n${photo}\n\n${end}\n\nWarm wishes,\n888 Grocery\n888grocery.com\n`,
+    subject: changed ? `Correct tracking number for order #${orderId}` : `Order #${orderId} is on its way: tracking number`,
+    hi, open, wait, auto, label, numbers, courier, url,
+    text: `${hi}\n\n${open}\n\nCourier: ${courier}\n${label}: ${numbers.join(', ')}\nTrack your parcel: ${url}\n\n${wait}\n\n${auto}\n`,
   };
 }
 

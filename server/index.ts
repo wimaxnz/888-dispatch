@@ -21,7 +21,7 @@ import { shopView, adminView } from './views.js';
 import { normalizePH, textsFor, manualText } from './sms.js';
 import { fromLazada, skuMap, lazadaStage, lazadaRawStatus, lazadaTracking, packReq, labelReq, rtsReq, packResult, rtsErrors } from './lazada.js';
 import { cleanTracking, alreadyEmailed, trackingEmail, shopifyPlan } from './tracking.js';
-import { CARRIERS, numbersOf, isWatched, needsCheck, toRegister, readTrack, parcelState, planReview, reviewDue, reviewEmail } from './parcels.js';
+import { CARRIERS, numbersOf, isWatched, needsCheck, toRegister, readTrack, parcelState, planReview, reviewDue, reviewEmail, headsDue, headsEmail } from './parcels.js';
 import { forwardLines, planJob, answerJob, supplierJob, jobTotal } from './forward.js';
 import { itemsFromProducts, buildPack, priceBatch, validateBatch, voucherCode, prefixFor, voucherState, packDeadline,
   voucherPackage, cleanRecipient, forecast, VOUCHER_DEFAULTS, roundTo10, splitAmount, voucherPayments, cleanBuyer, BATCH_PROP, voucherPhp, validateSelf, packForCard, giftCardCode } from './vouchers.js';
@@ -526,7 +526,7 @@ async function trackOrder(body: any) {
       <p style="margin:0 0 14px">${escH(m.hi)}</p><p style="margin:0 0 18px">${escH(m.open)}</p>
       <p style="margin:0 0 18px;padding:14px 16px;background:#f6f1ea;border-radius:8px">${m.label} (${escH(m.courier)})<br><b style="font-size:18px">${m.numbers.map(escH).join('<br>')}</b></p>
       <a href="${escH(m.url)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Track your parcel</a>
-      <p style="margin:0 0 14px">${escH(m.wait)}</p><p style="margin:0 0 14px">${escH(m.photo)}</p><p style="margin:0 0 14px">${escH(m.end)}</p><p style="margin:0">Warm wishes,<br>888 Grocery</p>`);
+      <p style="margin:0 0 14px">${escH(m.wait)}</p><p style="margin:0;font-size:13px;color:#6b625a">${escH(m.auto)}</p>`);
       mail = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `track-${id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
     }
   }
@@ -583,7 +583,7 @@ async function followParcels() {
     return { id: o.id, tracking: o.tracking, numbers: numbersOf(o), fresh: toRegister(o), carrier: (CARRIERS as any)[o.courier] };
   }));
   const asItem = (number: string, j: any) => ({ number, ...(j.carrier ? { carrier: j.carrier } : {}) });
-  const alerts: any[] = [];
+  const alerts: any[] = [], heads: any[] = [];
   for (const j of jobs) {
     let error = ''; const registered: string[] = [], status: any = {};
     try {
@@ -601,6 +601,10 @@ async function followParcels() {
       const w = o.track.watch;
       w.registered = [...new Set([...w.registered, ...registered])]; w.status = { ...w.status, ...status }; w.error = error || null;
       const p = parcelState(o);
+      if (!p.delivered && headsDue(o)) {
+        o.heads = { tracking: o.tracking, state: 'sending', at: now, tries: o.heads?.tracking === o.tracking ? o.heads.tries + 1 : 1 };
+        heads.push({ id: o.id, shopifyId: o.shopifyId, tracking: o.tracking, url: o.track.url });
+      }
       if (p.delivered) { if (d.deliver(o.id, now).ok) { w.auto = true; planReview(o, now); d.log(now, 'courier_delivered', { order: o.id }); } return null; }
       if (p.key && w.told !== p.key) { w.told = p.key; return `888: order ${o.id} needs a look. ${p.problem}`.slice(0, 300); }
       if (!p.key) w.told = null;
@@ -609,7 +613,23 @@ async function followParcels() {
     });
     if (alert) alerts.push({ kind: 'owner', ref: j.id, message: alert });
   }
+  for (const h of heads) await sendHeadsUp(h);
   await alertOwner(alerts);
+}
+// "Arriving today": asks for photos of the outside of the box, so we have proof of how it arrived.
+async function sendHeadsUp(h: any) {
+  const { data: row } = await db.from('shopify_orders').select('payload').eq('shopify_id', h.shopifyId).maybeSingle();
+  const p = row?.payload, to = String(p?.email || p?.contact_email || p?.customer?.email || '').trim().toLowerCase();
+  let r: any = { ok: false, response: 'No email address on this order' };
+  if (EMAIL_RE.test(to)) {
+    const m = headsEmail({ first: String(p?.customer?.first_name || p?.billing_address?.first_name || '').trim().slice(0, 40), orderId: h.id, url: h.url });
+    const para = (x: string) => `<p style="margin:0 0 16px">${escH(x)}</p>`;
+    const html = mailFrame(`${para(m.hi)}${m.parts.map(para).join('')}
+      <a href="${escH(m.url)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Track your parcel</a>
+      <p style="margin:0;font-size:13px;color:#6b625a">${escH(m.auto)}</p>`);
+    r = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `arriving-${h.id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
+  }
+  await withState(({ d, now }) => { const o = d.orders.get(h.id); if (o?.heads?.tracking === h.tracking) o.heads = { ...o.heads, state: r.ok ? 'sent' : 'failed', at: now, error: r.ok ? null : String(r.response).slice(0, 140) }; });
 }
 async function sendReviewEmails() {
   const { d: peek, now: t0 } = await readState();
@@ -624,17 +644,16 @@ async function sendReviewEmails() {
     let state = 'sent', error = '';
     if (!EMAIL_RE.test(to)) { state = 'skipped'; error = 'No email address on this order'; }
     else {
-      const { data: before } = await db.from('sms_log').select('ref').eq('to_number', to).eq('message', reviewEmail({ first: '', orderId: '' }).subject).eq('ok', true).limit(1);
-      if (before?.length) { state = 'skipped'; error = 'This customer was already asked before'; }
-      else {
-        const m = reviewEmail({ first: String(p?.customer?.first_name || p?.billing_address?.first_name || '').trim().slice(0, 40), orderId: j.id });
-        const para = (x: string) => `<p style="margin:0 0 16px">${escH(x)}</p>`;
-        const html = mailFrame(`${para(m.hi)}${para(m.parts[0])}${para(m.parts[1])}
-      <a href="${escH(m.link)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Write a Google review</a>
-      ${para(m.parts[2])}${para(m.parts[3])}<p style="margin:0">Warm wishes,<br>888 Grocery</p>`);
-        const r = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `review-${j.id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
-        if (!r.ok) { state = 'failed'; error = String(r.response).slice(0, 140); }
-      }
+      // Asked for a review on an earlier order: still say it was delivered, but do not ask again.
+      const { data: sent } = await db.from('sms_log').select('ref').eq('to_number', to).eq('ok', true);
+      const ask = !(sent ?? []).some((x: any) => String(x.ref ?? '').startsWith('review-'));
+      const m = reviewEmail({ first: String(p?.customer?.first_name || p?.billing_address?.first_name || '').trim().slice(0, 40), orderId: j.id, ask });
+      const para = (x: string) => `<p style="margin:0 0 16px">${escH(x)}</p>`;
+      const html = mailFrame(`${para(m.hi)}${para(m.open)}${para(m.photo)}${ask ? `${para(m.review)}
+      <a href="${escH(m.link)}" style="display:block;margin:0 0 18px;padding:16px 20px;border-radius:10px;text-align:center;font-weight:bold;font-size:16px;text-decoration:none;background:#4a2e1c;color:#ffffff">Write a Google review</a>` : ''}
+      ${para(m.end)}<p style="margin:0">Thank you,<br>888 Grocery</p>`);
+      const r = await resendEmail({ to, subject: m.subject, html, text: m.text, ref: `${ask ? 'review' : 'delivered'}-${j.id}`, from: '888 Grocery <hello@mail.888grocery.com>', bcc: ['888g2026@gmail.com'] });
+      if (!r.ok) { state = 'failed'; error = String(r.response).slice(0, 140); }
     }
     await withState(({ d, now }) => { const o = d.orders.get(j.id); if (o) o.review = { ...o.review, state, at: now, error: error || null }; });
   }

@@ -1,9 +1,9 @@
 // Follows website parcels with 17TRACK and decides what each courier status means for us.
-// Orders live in the dispatch state: o.track.watch (courier status) and o.review (thank-you email).
+// Orders live in the dispatch state: o.track.watch (courier status) and o.review (delivered email), o.heads (arriving-today email).
 export const CARRIERS = { 'J&T Express': 100240, 'LBC Express': 100264, 'Ninja Van': 100126, 'Flash Express': 100480, '2GO Express': 100354, 'AP Cargo': 101075 };
 export const REVIEW_LINK = 'https://search.google.com/local/writereview?placeid=ChIJR0GZdEoXlDMRjM5xZFSGwp8';
 const MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
-export const REVIEW_AFTER = DAY;
+export const REVIEW_AFTER = 2 * HOUR;
 
 export const numbersOf = (o) => String(o.tracking ?? '').split(', ').filter(Boolean);
 export const isWatched = (o) => o.source !== 'lazada' && o.status === 'shipped' && !!o.track?.url;
@@ -32,20 +32,32 @@ export function parcelState(o) {
     key: bad.map(([n, t]) => `${n}:${t.back ? 'back' : t.status}`).join('|') };
 }
 
-// Every delivered website order is asked once, whoever the customer is: nobody is left out for being unhappy,
-// and nothing is offered in return (Google's rules).
+// "Arriving today" goes once per tracking number, when the courier says a box is out for delivery. A failed send is tried again twice.
+export const headsDue = (o) => !!o.shopifyId && numbersOf(o).some((n) => { const t = o.track?.watch?.status?.[n]; return t?.status === 'OutForDelivery' && !t.back; })
+  && (o.heads?.tracking !== o.tracking || (o.heads.state === 'failed' && o.heads.tries < 3));
+export function headsEmail({ first, orderId, url }) {
+  const hi = first ? `Hi ${first},` : 'Hello,';
+  const parts = [
+    `Your order #${orderId} is out for delivery and should arrive today.`,
+    'When it arrives, please ask your family to take a few photos of the outside of the box before opening it: all sides, and the label. No need to photograph the items inside.',
+    'If the box looks damaged, reply to this email with the photos and we will help.',
+  ];
+  const auto = 'This is an automatic message from 888 Grocery.';
+  return { subject: `Order #${orderId} should arrive today`, hi, parts, auto, url, text: `${hi}\n\n${parts.join('\n\n')}\n\nTrack your parcel: ${url}\n\n${auto}\n` };
+}
+
+// Every delivered website order gets one "delivered" email. Each customer is asked for a Google review once, whoever they are:
+// nobody is left out for being unhappy, and nothing is offered in return (Google's rules).
 export const planReview = (o, now) => { if (o.source !== 'lazada' && o.shopifyId && !o.review) o.review = { state: 'waiting', due: now + REVIEW_AFTER }; };
 export const reviewDue = (o, now) => o.status === 'delivered' && !!o.review && now >= o.review.due && now - o.review.due < 7 * DAY
   && (o.review.state === 'waiting' || (o.review.state === 'failed' && (o.review.tries ?? 1) < 3 && now - o.review.at > HOUR) || (o.review.state === 'sending' && (o.review.tries ?? 1) < 3 && now - o.review.at > HOUR));
 
-export function reviewEmail({ first, orderId }) {
+export function reviewEmail({ first, orderId, ask = true }) {
   const hi = first ? `Hi ${first},` : 'Hello,';
-  const parts = [
-    `Your order #${orderId} has been delivered. We hope your family loved it!`,
-    'If you have a minute, would you share your experience on Google? We\'re a small shop, and it really helps other families find us.',
-    'And if your family took a photo or video of opening the box, we\'d love to see it. Just reply to this email, or tag @888grocery on Instagram or @888grocery.ph on TikTok. We\'ll always ask you before we share it.',
-    'If anything wasn\'t right, please reply and tell us, so we can fix it.',
-  ];
-  return { subject: 'How did we do? Your 888 Grocery order has arrived', hi, parts, link: REVIEW_LINK,
-    text: `${hi}\n\n${parts[0]}\n\n${parts[1]}\n\nWrite a Google review: ${REVIEW_LINK}\n\n${parts[2]}\n\n${parts[3]}\n\nWarm wishes,\n888 Grocery\n888grocery.com\n` };
+  const open = `We're glad your order #${orderId} has been delivered. We hope your family loves it!`;
+  const photo = 'Did your family take photos of the box when it arrived? Please reply and send them to us. The outside of the box is all we need.';
+  const review = ask ? 'If you have a minute, a Google review really helps our small shop.' : '';
+  const end = 'If anything wasn\'t right, please tell us so we can fix it.';
+  return { subject: `Order #${orderId} has been delivered`, hi, open, photo, review, end, link: REVIEW_LINK,
+    text: `${hi}\n\n${open}\n\n${photo}\n\n${ask ? `${review}\nWrite a Google review: ${REVIEW_LINK}\n\n` : ''}${end}\n\nThank you,\n888 Grocery\n` };
 }

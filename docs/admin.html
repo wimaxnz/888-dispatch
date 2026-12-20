@@ -287,8 +287,8 @@ function parcelHtml(o) {
   const seen = list.map(([n, t]) => { const bad = t.back || ['DeliveryFailure', 'Exception', 'Expired'].includes(t.status);
     return `<div class="status ${bad ? 'bad' : t.status === 'Delivered' ? 'ok' : 'info'}"><b>Courier says: ${esc(t.back ? 'Coming back to us' : PARCEL[t.status] ?? t.status)}</b>${esc(t.text)}${t.at ? ` · ${when.format(new Date(t.at))}` : ''}${list.length > 1 ? ` · ${esc(n)}` : ''}</div>`; }).join('');
   const err = w?.error && o.status === 'shipped' ? `<p class="note">${esc(w.error)}</p>` : '';
-  const mail = !r ? '' : `<p class="note">${{ waiting: `Thank-you email with the Google review link goes out ${when.format(r.due)}.`, sending: 'Sending the thank-you email…', sent: `Thank-you email sent ${when.format(r.at)}.`,
-    failed: `Thank-you email did not go out: ${esc(r.error)}`, skipped: `No thank-you email. ${esc(r.error ?? '')}` }[r.state] ?? ''}</p>${['waiting', 'failed'].includes(r.state) ? `<div class="acts"><button class="btn small" data-act="reviewSkip" data-id="${esc(o.id)}">Don't send the thank-you email</button></div>` : ''}`;
+  const mail = !r ? '' : `<p class="note">${{ waiting: `Delivered email (photos and Google review) goes out ${when.format(r.due)}.`, sending: 'Sending the delivered email…', sent: `Delivered email sent ${when.format(r.at)}.`,
+    failed: `Delivered email did not go out: ${esc(r.error)}`, skipped: `No delivered email. ${esc(r.error ?? '')}` }[r.state] ?? ''}</p>${['waiting', 'failed'].includes(r.state) ? `<div class="acts"><button class="btn small" data-act="reviewSkip" data-id="${esc(o.id)}">Don't send the delivered email</button></div>` : ''}`;
   return seen + err + mail;
 }
 
@@ -546,7 +546,7 @@ document.addEventListener('click', async (ev) => {
   }
   if (a === 'hubship' && !twice('hs' + id)) return;
   if (a === 'hubship') await act({ act: 'hubship', orderId: id, tracking: 'HUB' }, 'Marked as shipped from the hub');
-  if (a === 'reviewSkip') await act({ act: 'reviewSkip', orderId: id }, 'The thank-you email will not be sent');
+  if (a === 'reviewSkip') await act({ act: 'reviewSkip', orderId: id }, 'The delivered email will not be sent');
   if (a === 'deliver') await act({ act: 'deliver', orderId: id }, 'Marked as delivered');
   if (a === 'manualDone') await act({ act: 'manualDone', id }, 'Marked as handled');
   if (a === 'lazadaWarehouse') { await act({ act: 'lazadaWarehouse', shopId: shop, code: document.getElementById(`wh-${shop}`).value }, 'Lazada warehouse saved'); }
