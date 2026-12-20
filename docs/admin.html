@@ -75,6 +75,7 @@ tr:last-child td { border-bottom: 0 } .r { text-align: right }
 .fwd h4 { margin: 0 } .fwd ul { list-style: none; margin: 0; padding: 0 } .fwd li { padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px } .fwd li:first-child { border-top: 0 }
 .fwd li label { display: flex; gap: 8px; align-items: flex-start } .fwd li small { color: var(--muted) } .fwd input[type=checkbox] { width: 20px; height: 20px; flex: none }
 .fwd select, .fwd input[type=text], .fwd input[type=url] { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 9px; padding: 9px; background: var(--surface); font: inherit; font-size: 15px }
+.cardmsg { margin: 12px 0; padding: 12px 14px; border-radius: 12px; border: 2px dashed var(--line); display: grid; gap: 8px; justify-items: start } .cardmsg p { margin: 0; white-space: pre-wrap; font-size: 16px; overflow-wrap: anywhere }
 .fwd .no { color: var(--bad); font-weight: 600 }
 </style>
 </head>
@@ -226,6 +227,7 @@ function detail(o) {
     ${o.followUpOf ? `<p class="note">This sends the missing items from order ${esc(o.followUpOf)}.</p>` : ''}
     ${clockOf(o) ? `<p>${clockHtml(o)} <span class="note">ship by ${when.format(o.deadline)}</span></p>` : ''}
     ${deliveryText(o) ? `<div class="status ${o.lazada?.status === 'failed_delivery' ? 'bad' : 'info'}"><b>Delivery status</b>${esc(deliveryText(o))}${o.source === 'lazada' ? ` · Lazada order ${esc(o.lazada?.orderId || '')}` : ''}${o.deliveredAt ? ` · delivered ${when.format(o.deliveredAt)}` : o.shippedAt ? ` · shipped ${when.format(o.shippedAt)}` : ''}</div>` : ''}
+    ${o.note && o.source !== 'lazada' ? `<div class="cardmsg"><b>Message for the card</b><p>${esc(o.note)}</p><button class="btn small" data-copynote="${esc(o.id)}">Copy message</button></div>` : ''}
     ${o.items?.length ? `<h4>Items to pack</h4><ul class="items2">${o.items.map((i) => `<li><b class="num">${i.qty}×</b> ${esc(i.name)}</li>`).join('')}</ul>` : ''}
     <div class="acts">
       ${['find', 'buy', 'pack'].includes(o.stage) ? `<button class="btn small danger" data-act="tohub" data-id="${esc(o.id)}">${confirmKey === 'hub' + o.id ? 'Tap again: send to hub' : 'Send to 888 hub'}</button>` : ''}
@@ -391,6 +393,7 @@ function printPacking(list) {
   printDoc('Packing lists', list.map((o) => `<div class="sheet"><h2>${o.source === 'lazada' ? 'Lazada' : 'Website'} order ${esc(o.id)}</h2>
     <p>${esc(o.title)}<br>Ship by <b>${when.format(o.deadline)}</b>${o.lazada?.tracking ? ` · J&amp;T ${esc(o.lazada.tracking)}` : ''}</p>
     <table><thead><tr><th></th><th>Item</th><th>Qty</th></tr></thead><tbody>${o.items.map((i) => `<tr><td style="width:24px"><span class="box"></span></td><td>${esc(i.name)}${i.contents?.length ? `<br><small>= ${i.contents.map(([q, n]) => `${q * i.qty} × ${esc(n)}`).join(', ')}</small>` : ''}</td><td class="q">${i.qty}</td></tr>`).join('')}</tbody></table>
+    ${o.note && o.source !== 'lazada' ? `<p style="border:2px solid #000;padding:8px 10px"><span class="box"></span><b>Card inside the box:</b><br><span style="white-space:pre-wrap">${esc(o.note)}</span></p>` : ''}
     ${o.dropped?.length ? `<p><b>Do not pack:</b> ${o.dropped.map(esc).join(', ')}</p>` : ''}<p>Packed by: ____________ &nbsp; Checked by: ____________</p></div>`).join(''));
 }
 async function printSlips(list) {
@@ -514,6 +517,11 @@ document.addEventListener('click', async (ev) => {
   }
   if (b.dataset.open) { sel = b.dataset.open; tab = 'orders'; delete events[sel]; render(); return; }
   if (b.hasAttribute('data-logout')) { logout(); return; }
+  if (b.dataset.copynote) {
+    const t = V.orders.find((x) => x.id === b.dataset.copynote)?.note ?? '';
+    try { await navigator.clipboard.writeText(t); toast('Message copied'); } catch { getSelection().selectAllChildren(b.parentElement.querySelector('p')); toast('Select and copy the message'); }
+    return;
+  }
   if (b.dataset.copymsg) {
     const o = V.orders.find((x) => x.id === b.dataset.copymsg), n = o.droppedNames, them = n.length > 1 ? 'them' : 'it';
     const msg = `Hi${o.buyer?.name ? ' ' + o.buyer.name : ''}, sorry for the inconvenience. ${n.join(' and ')} ${n.length > 1 ? 'were' : 'was'} out of stock near your family, so we sent everything else in your 888 order ${o.id}. Would you like a refund of ${peso(o.missingRefund)} for ${them}, or shall we send ${them} later? Just reply and we'll sort it out. Salamat po!`;
