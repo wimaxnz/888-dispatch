@@ -264,11 +264,17 @@ function say(e) {
 const COURIERS = ['J&T Express', 'LBC Express', 'Ninja Van', 'Flash Express', '2GO Express', 'AP Cargo'];
 let trk = {}, trkOpen = null;
 const trkOf = (o) => trk[o.id] ??= { courier: o.courier && !COURIERS.includes(o.courier) ? 'other' : o.courier ?? '', other: o.courier && !COURIERS.includes(o.courier) ? o.courier : '', tracking: o.tracking === 'HUB' ? '' : o.tracking ?? '', link: '' };
+function paypalHtml(o) {
+  const p = o.track?.paypal;
+  if (!p || p.state === 'skip' || p.tracking !== o.tracking) return '';
+  if (p.state === 'ok') return '<p class="note">PayPal has the tracking number.</p>';
+  return `<p class="note">${p.state === 'failed' ? 'PayPal does not have the tracking number. Please add it by hand in PayPal.' : 'Sending the tracking number to PayPal. The portal keeps trying by itself.'}${p.error ? ' ' + esc(p.error) : ''}</p>`;
+}
 function trackHtml(o) {
   if (o.source === 'lazada' || !((o.stage === 'hub' && o.status === 'assigned') || o.status === 'shipped')) return '';
   const sent = o.track?.email?.state === 'sent', done = o.status === 'shipped' && o.track, mailBad = done && !sent, shopBad = done && o.track.shopify && !o.track.shopify.ok;
   const state = done ? `<div class="status ${mailBad ? 'bad' : 'ok'}"><b>${esc(o.courier)} · ${esc(o.tracking)}</b>${sent ? 'Customer emailed.' : `The customer has NOT been emailed. ${esc(o.track.email?.error ?? '')}`}${
-    o.track.shopify?.ok ? ' Shopify updated.' : ''}</div>${shopBad ? `<p class="note">Shopify not updated: ${esc(o.track.shopify.error)} Please mark the order fulfilled there, and untick "send shipment details".</p>` : ''}` : '';
+    o.track.shopify?.ok ? ' Shopify updated.' : ''}</div>${shopBad ? `<p class="note">Shopify not updated: ${esc(o.track.shopify.error)} Please mark the order fulfilled there, and untick "send shipment details".</p>` : ''}${paypalHtml(o)}` : '';
   if (done && !mailBad && trkOpen !== o.id) return `<h4>Tracking number</h4>${state}<div class="acts"><button class="btn small" data-act="trkEdit" data-id="${esc(o.id)}">Change the number</button></div>`;
   const f = trkOf(o), at = `data-id="${esc(o.id)}"`;
   return `<h4>Tracking number</h4>${state}<div class="fwd">
@@ -463,6 +469,7 @@ const RULES = [
   ['partial.shortageDeclinesToDrop', 'Remove item after (shops)', 'When this many shops can\'t get the same item.'],
 ];
 const get = (p) => p.split('.').reduce((o, k) => o[k], V.rules);
+let ppDraft = { id: '', secret: '' }; // kept while you switch between this page and PayPal to copy each part
 function rulesView() {
   return `<section class="card"><h2>Shop pay</h2><form class="form" id="payout">
       <label class="field">Shop's share of the goods price (%)<input id="p-share" type="number" min="1" max="99" value="${Math.round((V.payout?.share ?? 0.7) * 100)}"></label>
@@ -476,6 +483,13 @@ function rulesView() {
       <label class="field">Your Philippine mobile for alerts<input id="o-phone" inputmode="tel" value="${esc(V.ownerPhone || '')}" placeholder="0917 123 4567"></label>
       <button class="btn primary">Save</button>${V.ownerPhone ? '<button class="btn" type="button" data-act="testSms">Send me a test text</button>' : ''}</form>
       <p class="note">You'll get an alert when the hub must send an order, a buyer needs asking about missing items, a Shopify order needs you, or a shop is paused. Email works anywhere. Texts go through Semaphore, which only sends to Philippine numbers. Fill in one or both; leave a box empty to switch that one off.</p></section>
+    <section class="card"><h2>PayPal tracking</h2>
+      ${V.paypal ? `<div class="status ${V.paypal.missing?.length ? 'bad' : 'ok'}">${V.paypal.missing?.length ? `<b>Key saved, but permission is missing: ${esc(V.paypal.missing.join(' and '))}.</b>Tick it in the PayPal app and save there. If you just ticked it, wait a few hours, then paste the key here again.` : '<b>Connected.</b>Tracking numbers go to PayPal by themselves.'}</div>` : '<p class="note">Not connected yet. Paste the key from your PayPal developer page (Live, not Sandbox).</p>'}
+      <form class="form" id="paypalform" autocomplete="off">
+      <label class="field">Client ID<input id="pp-id" type="password" autocomplete="off" data-pp="id" value="${esc(ppDraft.id)}"></label>
+      <label class="field">Secret<input id="pp-sec" type="password" autocomplete="new-password" data-pp="secret" value="${esc(ppDraft.secret)}"></label>
+      <button class="btn primary">${V.paypal ? 'Replace the key' : 'Save and connect'}</button>${V.paypal ? `<button class="btn" type="button" data-act="paypalOff">${confirmKey === 'ppoff' ? 'Tap again to disconnect' : 'Disconnect'}</button>` : ''}</form>
+      <p class="note">The key is checked with PayPal, then kept on the server. This page never shows it again.</p></section>
     <section class="card"><h2>Dispatch rules</h2><div class="rules">${RULES.map(([k, l, h]) => `<div class="rule"><label for="r-${k}">${l}</label>
       <input id="r-${k}" data-rule="${k}" type="number" min="0" max="1000" value="${get(k)}"><small>${h}</small></div>`).join('')}</div>
     <p class="note">Changes apply to new offers straight away.</p></section>
@@ -552,6 +566,7 @@ document.addEventListener('click', async (ev) => {
     if (r?.ok) { trkOpen = null; delete trk[id]; toast(r.emailFailed ? 'Saved, but the email did not go out.' : r.emailed ? 'Saved. The customer has been emailed.' : 'Saved. The customer already had this number.'); }
     delete events[id]; render(); loadEvents(id); return;
   }
+  if (a === 'paypalOff') { if (twice('ppoff')) await act({ act: 'paypalOff' }, 'PayPal is disconnected'); return; }
   if (a === 'hubship' && !twice('hs' + id)) return;
   if (a === 'hubship') await act({ act: 'hubship', orderId: id, tracking: 'HUB' }, 'Marked as shipped from the hub');
   if (a === 'reviewSkip') await act({ act: 'reviewSkip', orderId: id }, 'The delivered email will not be sent');
@@ -577,11 +592,15 @@ document.addEventListener('submit', async (ev) => {
     const r = await act({ act: 'addShop', name: v('s-name'), city: v('s-city'), province: v('s-prov'), phone: v('s-phone') });
     if (r?.link) { newLink = { name: v('s-name'), url: `${SHOP_PAGE}#t=${r.link}` }; toast('Shop added. Send them the link.'); render(); }
   }
+  if (f.id === 'paypalform') {
+    const r = await act({ act: 'paypalKey', clientId: ppDraft.id, secret: ppDraft.secret });
+    if (r?.ok) { ppDraft = { id: '', secret: '' }; toast(r.missing?.length ? 'Key saved. PayPal still needs a permission.' : 'PayPal is connected.'); render(); }
+  }
   if (f.id === 'emailform') await act({ act: 'ownerEmail', email: document.getElementById('o-email').value }, 'Email saved');
   if (f.id === 'ownerform') await act({ act: 'ownerPhone', phone: document.getElementById('o-phone').value }, 'Saved');
   if (f.id === 'payout') await act({ act: 'payoutRule', share: Number(document.getElementById('p-share').value) / 100, packingFee: Number(document.getElementById('p-fee').value) }, 'Shop pay saved');
 });
-document.addEventListener('input', (ev) => { const k = ev.target.dataset.trk; if (k && k !== 'courier') { (trk[ev.target.dataset.id] ??= {})[k] = ev.target.value;
+document.addEventListener('input', (ev) => { if (ev.target.dataset.pp) { ppDraft[ev.target.dataset.pp] = ev.target.value; return; } const k = ev.target.dataset.trk; if (k && k !== 'courier') { (trk[ev.target.dataset.id] ??= {})[k] = ev.target.value;
   if (confirmKey === 'tr' + ev.target.dataset.id) { confirmKey = null; const b = document.querySelector('[data-act="track"]'); if (b) b.textContent = 'Save and email the customer'; } } });
 document.addEventListener('input', (ev) => { if (ev.target.dataset.fwdnote) fwdNote[ev.target.dataset.fwdnote] = ev.target.value; });
 document.addEventListener('change', async (ev) => { const t = ev.target;

@@ -22,6 +22,7 @@ import { normalizePH, textsFor, manualText } from './sms.js';
 import { fromLazada, skuMap, lazadaStage, lazadaRawStatus, lazadaTracking, packReq, labelReq, rtsReq, packResult, rtsErrors } from './lazada.js';
 import { cleanTracking, alreadyEmailed, trackingEmail, shopifyPlan } from './tracking.js';
 import { CARRIERS, numbersOf, isWatched, needsCheck, toRegister, readTrack, parcelState, planReview, reviewDue, reviewEmail, headsDue, headsEmail } from './parcels.js';
+import { needsPaypal, paidWithPaypal, wanted, pickPayment, trackerFor, missingScopes, waitAfter, ALERT_AT, GIVE_UP } from './paypal.js';
 import { shipMail } from './shipmail.js';
 import { forwardLines, planJob, answerJob, supplierJob, jobTotal } from './forward.js';
 import { itemsFromProducts, buildPack, priceBatch, validateBatch, voucherCode, prefixFor, voucherState, packDeadline,
@@ -368,7 +369,7 @@ async function onShop(req: Request, url: URL) {
 }
 
 // ---------- Admin ----------
-const aview = (d: any, extra: any, now: number) => ({ ...adminView(d, extra, now), ownerEmail: extra.ownerEmail ?? '' });
+const aview = (d: any, extra: any, now: number) => ({ ...adminView(d, extra, now), ownerEmail: extra.ownerEmail ?? '', paypal: extra.paypal ?? null });
 const RULE_PATHS = ['rings.localKm', 'rings.nearbyKm', 'waveSize', 'offerMinutes', 'hubAfterHours', 'shipWithinHours', 'strikesToSuspend',
   'partial.maxMissingItems', 'partial.maxMissingValuePct', 'partial.sourceWithinHours', 'partial.shortageDeclinesToDrop'];
 
@@ -390,6 +391,11 @@ async function onAdmin(req: Request, url: URL) {
   if (['lzPack', 'lzLabel', 'lzRts', 'lzLabels'].includes(body.act)) {
     const result = body.act === 'lzLabels' ? await lazadaLabels((Array.isArray(body.orderIds) ? body.orderIds : []).map(String))
       : await lazadaShip(body.act, String(body.orderId), null);
+    const { d, extra, now } = await readState();
+    return json({ result, view: aview(d, extra, now) });
+  }
+  if (body.act === 'paypalKey' || body.act === 'paypalOff') {
+    const result = body.act === 'paypalKey' ? await savePaypalKey(body) : await removePaypalKey();
     const { d, extra, now } = await readState();
     return json({ result, view: aview(d, extra, now) });
   }
@@ -560,6 +566,105 @@ async function shopifyTracking(start: any, t: any): Promise<{ ok: boolean; error
     const msg = String((e as Error).message ?? e).slice(0, 160);
     return { ok: false, error: /access denied|access scope|no Shopify access|permission/i.test(msg) ? 'The portal is not allowed to change orders in Shopify yet.' : msg };
   }
+}
+
+// ---------- Tracking number to PayPal ----------
+// Runs from the timer. Needs app_secrets.paypal_client_id and paypal_client_secret (pasted in the portal's settings; never sent back out).
+const PAYPAL = 'https://api-m.paypal.com';
+async function paypalLogin(id: string, sec: string): Promise<{ token?: string; scope?: string; error?: string }> {
+  const res = await fetch(`${PAYPAL}/v1/oauth2/token`, { method: 'POST', headers: { authorization: 'Basic ' + btoa(`${id}:${sec}`), 'content-type': 'application/x-www-form-urlencoded' }, body: 'grant_type=client_credentials' });
+  const j = await res.json().catch(() => null);
+  if (res.ok && j?.access_token) return { token: j.access_token, scope: j.scope };
+  return { error: res.status === 401 ? 'PayPal did not accept this key. Copy both parts again, from the Live tab (not Sandbox).' : `PayPal did not answer properly (${res.status}). Please try again.` };
+}
+async function savePaypalKey(body: any) {
+  const id = String(body.clientId ?? '').trim(), sec = String(body.secret ?? '').trim();
+  if (!/^[\w-]{40,120}$/.test(id) || !/^[\w-]{40,120}$/.test(sec)) return { ok: false, reason: 'That does not look like a PayPal key. Paste the Client ID and the Secret.' };
+  const l = await paypalLogin(id, sec);
+  if (l.error) return { ok: false, reason: l.error };
+  const missing = missingScopes(l.scope);
+  const { error } = await db.from('app_secrets').upsert([{ name: 'paypal_client_id', value: id }, { name: 'paypal_client_secret', value: sec }], { onConflict: 'name' });
+  if (error) return { ok: false, reason: 'The key could not be saved. Please try again.' };
+  await withState(({ d, extra, now }) => {
+    extra.paypal = { savedAt: now, missing };
+    for (const o of d.orders.values()) if (o.track?.paypal && ['waiting', 'failed'].includes(o.track.paypal.state)) o.track.paypal = { ...o.track.paypal, state: 'waiting', tries: 0, nextAt: 0, told: false };
+  });
+  return { ok: true, missing };
+}
+async function removePaypalKey() {
+  const { error } = await db.from('app_secrets').delete().in('name', ['paypal_client_id', 'paypal_client_secret']);
+  if (error) return { ok: false, reason: 'The key could not be removed. Please try again.' };
+  await withState(({ extra }) => { extra.paypal = null; });
+  return { ok: true };
+}
+async function paypalTracking() {
+  const { d: peek, now: t0 } = await readState();
+  if (![...peek.orders.values()].some((o: any) => needsPaypal(o, t0))) return;
+  const id = await secret('paypal_client_id'), sec = await secret('paypal_client_secret');
+  if (!id || !sec) return;
+  // Claim first (nextAt), so two ticks never send twice.
+  const jobs: any[] = await withState(({ d, now }) => [...d.orders.values()].filter((o: any) => needsPaypal(o, now)).slice(0, 5).map((o: any) => {
+    const old = o.track.paypal, same = old?.tracking === o.tracking;
+    const sent = old?.sent ?? [];
+    o.track.paypal = { tracking: o.tracking, state: 'waiting', tries: (same ? old.tries ?? 0 : 0) + 1, told: same ? !!old.told : false, txn: old?.txn ?? null, sent, error: same ? old.error ?? null : null, nextAt: now + 10 * 60000 };
+    return { id: o.id, shopifyId: o.shopifyId, tracking: o.tracking, courier: o.courier, numbers: numbersOf(o), txn: old?.txn ?? null, sent };
+  }));
+  if (!jobs.length) return;
+  const l = await paypalLogin(id, sec), alerts: any[] = [];
+  const ask = async (path: string, method = 'GET', body?: unknown) => {
+    const res = await fetch(PAYPAL + path, { method, headers: { authorization: `Bearer ${l.token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const j = await res.json().catch(() => null);
+    if (res.status === 403) throw new Error('The PayPal key does not have permission yet. A new permission can take a few hours to start.');
+    return { res, j, why: String(j?.errors?.[0]?.details?.[0]?.description ?? j?.errors?.[0]?.message ?? j?.details?.[0]?.description ?? j?.message ?? `HTTP ${res.status}`).slice(0, 120) };
+  };
+  for (const job of jobs) {
+    let state = 'waiting', error = '', txn = job.txn; const sent: any[] = [...job.sent];
+    try {
+      const { data: row } = await db.from('shopify_orders').select('payload').eq('shopify_id', job.shopifyId).maybeSingle();
+      if (!row) throw new Error('The order details were not found.');
+      if (!paidWithPaypal(row.payload)) state = 'skip';
+      else {
+        if (l.error) throw new Error(l.error);
+        if (!txn) {
+          const want = wanted(row.payload);
+          if (!want.ok) throw new Error('The order has no amount or time.');
+          const q = new URLSearchParams({ start_date: new Date(want.at - 30 * 60000).toISOString(), end_date: new Date(want.at + 30 * 60000).toISOString(), fields: 'transaction_info', page_size: '100', page: '1' });
+          const r = await ask(`/v1/reporting/transactions?${q}`);
+          if (!r.res.ok) throw new Error(`PayPal search: ${r.why}`);
+          const hit = pickPayment(r.j?.transaction_details, want);
+          if (!hit.id) throw new Error(hit.error);
+          txn = hit.id;
+        }
+        const have = await ask(`/v1/shipping/trackers?transaction_id=${txn}`);
+        if (!have.res.ok && have.res.status !== 404) throw new Error(`PayPal: ${have.why}`);
+        const live = (have.j?.trackers ?? []).filter((t: any) => t.status !== 'CANCELLED').map((t: any) => t.tracking_number);
+        const fresh = job.numbers.filter((n: string) => !live.includes(n));
+        if (fresh.length) {
+          const r = await ask('/v1/shipping/trackers', 'POST', { trackers: fresh.map((n: string) => trackerFor(txn, n, job.courier)) });
+          if (!r.res.ok || r.j?.errors?.length) throw new Error(`PayPal: ${r.why}`);
+          for (const n of fresh) sent.push({ n, courier: job.courier });
+        }
+        // A number we sent earlier and then corrected: cancel it, only if it was ours.
+        for (const s of sent.filter((x) => !job.numbers.includes(x.n) && live.includes(x.n))) {
+          const r = await ask(`/v1/shipping/trackers/${encodeURIComponent(`${txn}-${s.n}`)}`, 'PUT', trackerFor(txn, s.n, s.courier, 'CANCELLED'));
+          if (!r.res.ok) throw new Error(`The old number is still in PayPal: ${r.why}`);
+        }
+        state = 'ok';
+      }
+    } catch (e) { error = String((e as Error).message ?? e).slice(0, 160); }
+    const alert: any = await withState(({ d, now }) => {
+      const o = d.orders.get(job.id), pp = o?.track?.paypal;
+      if (!pp) return null;
+      pp.txn = txn; pp.sent = sent;
+      if (pp.tracking !== job.tracking || o.tracking !== job.tracking) return null; // number changed meanwhile: next tick sends the new one
+      if (state !== 'waiting') { Object.assign(pp, { state, error: null, at: now }); return null; }
+      Object.assign(pp, { error, nextAt: now + waitAfter(pp.tries), ...(pp.tries >= GIVE_UP ? { state: 'failed' } : {}) });
+      if (pp.tries >= ALERT_AT && !pp.told) { pp.told = true; return `888: the tracking number for order ${o.id} is not in PayPal yet. ${error} You can add it by hand in PayPal.`.slice(0, 300); }
+      return null;
+    });
+    if (alert) alerts.push({ kind: 'owner', ref: job.id, message: alert });
+  }
+  await alertOwner(alerts);
 }
 
 // ---------- Following the parcel (17TRACK), then the thank-you email ----------
@@ -1594,6 +1699,7 @@ async function onTick(req: Request) {
   if (!same(req.headers.get('x-cron-key'), await secret('cron_key'))) return json({ error: 'no' }, 403);
   const n = await withState(({ d, now }) => { const b = d.events.length; d.tick(now); return d.events.length - b; });
   try { await followParcels(); } catch (e) { console.error('parcels', e); }
+  try { await paypalTracking(); } catch (e) { console.error('paypal', e); }
   try { await sendReviewEmails(); } catch (e) { console.error('review emails', e); }
   try { await emailPendingVoucherBuyers(); } catch (e) { console.error('voucher emails', e); }
   return json({ ok: true, events: n });
